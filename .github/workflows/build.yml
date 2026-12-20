@@ -20,6 +20,32 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+          cache: 'gradle'
+
+      - name: Configure Maven Central mirror (avoid HTTP 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-central-mirror.gradle
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def redirectMavenCentral = { repos ->
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.startsWith("https://repo.maven.apache.org/maven2")) {
+                          repo.setUrl(mirrorUrl)
+                      }
+                  }
+              }
+          }
+          gradle.allprojects { p ->
+              redirectMavenCentral(p.buildscript.repositories)
+              redirectMavenCentral(p.repositories)
+          }
+          gradle.settingsEvaluated { settings ->
+              redirectMavenCentral(settings.pluginManagement.repositories)
+              redirectMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          EOF
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -38,8 +64,16 @@ jobs:
 
       - name: Build Android Release APKs (AI Studio)
         run: |
-          flutter build apk --release --dart-define=APP_VERSION=0.1.${{ github.run_number }}
-          flutter build apk --release --split-per-abi --dart-define=APP_VERSION=0.1.${{ github.run_number }}
+          build_with_retry() {
+            for i in 1 2 3; do
+              if "$@"; then return 0; fi
+              echo "Attempt $i failed; waiting 20s before retry..."
+              sleep 20
+            done
+            return 1
+          }
+          build_with_retry flutter build apk --release --dart-define=APP_VERSION=0.1.${{ github.run_number }}
+          build_with_retry flutter build apk --release --split-per-abi --dart-define=APP_VERSION=0.1.${{ github.run_number }}
           mkdir -p build/dist-ai
           cp build/app/outputs/flutter-apk/app-release.apk build/dist-ai/SyncTask-AI-Studio-Android.apk
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/dist-ai/SyncTask-AI-Studio-Android-arm64.apk
