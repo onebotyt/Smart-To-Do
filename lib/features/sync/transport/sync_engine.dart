@@ -72,12 +72,22 @@ class SyncEngine {
   /// Max raw bytes allowed for direct clipboard image sync (10 MB).
   static const int maxClipboardImageBytes = 10 * 1024 * 1024;
 
+  /// Predicate checked before accepting inbound clipboard items.
+  /// If null, clipboard items are accepted whenever the corresponding callback is set.
+  bool Function()? canAcceptClipboard;
+  bool Function()? canAcceptClipboardImages;
+
   /// Callback when verified clipboard text is received from a trusted peer.
-  void Function(String text, String senderId)? onClipboardReceived;
+  /// Return true if accepted and applied, false if disabled/paused.
+  bool Function(String text, String senderId)? onClipboardReceived;
 
   /// Callback when verified clipboard image bytes are received from a trusted peer.
-  void Function(Uint8List bytes, String mimeType, String hash, String senderId)?
+  /// Return true if accepted and applied, false if disabled/paused.
+  bool Function(Uint8List bytes, String mimeType, String hash, String senderId)?
       onClipboardImageReceived;
+
+  /// Last error code encountered during a clipboard broadcast (never contains content).
+  String? lastClipboardErrorCode;
 
   /// Callback when tasks are received and applied from a peer.
   void Function()? onTasksReceived;
@@ -458,8 +468,21 @@ class SyncEngine {
     }
   }
 
+  /// Remove a revoked/deleted peer's cached X.509 certificate PEM.
+  Future<void> removePeerCert(String peerId) async {
+    try {
+      final identity = await _ensureTlsIdentity();
+      await identity.removePeerCert(peerId);
+    } catch (_) {}
+  }
+
   /// Perform bidirectional sync with a paired trusted device.
-  Future<SyncResult> syncWithDevice(Device device) async {
+  /// When [updateAddressOnSuccess] is true, the device's stored IP/port are
+  /// updated ONLY after pinned TLS + RSA-SHA256 verification succeeds.
+  Future<SyncResult> syncWithDevice(
+    Device device, {
+    bool updateAddressOnSuccess = false,
+  }) async {
     if (!device.trusted) {
       return const SyncResult(
         success: false,
@@ -585,7 +608,11 @@ class SyncEngine {
 
       // Mark local change log entries as synced
       await _taskRepo.markChangesSynced();
-      await _deviceRepo.updateLastSeen(device.id);
+      await _deviceRepo.updateLastSeen(
+        device.id,
+        ipAddress: updateAddressOnSuccess ? host : null,
+        port: updateAddressOnSuccess ? device.port : null,
+      );
 
       return SyncResult(
         success: true,
@@ -604,12 +631,16 @@ class SyncEngine {
   /// Broadcast copied text to all trusted paired devices over local network.
   /// Flushes the socket and waits briefly for peer ACK so payloads are not truncated on close.
   Future<int> broadcastClipboardText(String text, String hash) async {
+    lastClipboardErrorCode = null;
     final trusted = await _deviceRepo.getTrustedDevices();
     final localDeviceId = await _deviceRepo.getLocalDeviceId();
     final targets = trusted
         .where((d) => d.ipAddress != null && d.ipAddress!.isNotEmpty)
         .toList();
-    if (targets.isEmpty) return 0;
+    if (targets.isEmpty) {
+      lastClipboardErrorCode = 'NO_PEERS';
+      return 0;
+    }
 
     final msg = SyncMessage.clipboardText(
       senderId: localDeviceId,
@@ -619,10 +650,15 @@ class SyncEngine {
     final results = await Future.wait(
       targets.map((device) => _sendClipboardMessageWithAck(device, msg)),
     );
-    final deliveredCount = results.where((ok) => ok).length;
+    final deliveredCount = results.where((r) => r.ok).length;
+    if (deliveredCount == 0) {
+      lastClipboardErrorCode =
+          results.map((r) => r.errorCode).firstWhere((c) => c != null, orElse: () => 'UNREACHABLE');
+    }
     AppLogger.info(
       'clipboard',
-      'Broadcast text (${text.length} chars) to $deliveredCount/${targets.length} trusted peer(s)',
+      'Broadcast text (${text.length} chars) to $deliveredCount/${targets.length} trusted peer(s)'
+      '${deliveredCount == 0 && lastClipboardErrorCode != null ? " [$lastClipboardErrorCode]" : ""}',
     );
     return deliveredCount;
   }
@@ -633,7 +669,9 @@ class SyncEngine {
     String mimeType,
     String hash,
   ) async {
+    lastClipboardErrorCode = null;
     if (bytes.isEmpty || bytes.length > maxClipboardImageBytes) {
+      lastClipboardErrorCode = 'INVALID_IMAGE';
       AppLogger.warning(
         'clipboard',
         'Skipped clipboard image broadcast: invalid size (${bytes.length} bytes)',
@@ -646,7 +684,10 @@ class SyncEngine {
     final targets = trusted
         .where((d) => d.ipAddress != null && d.ipAddress!.isNotEmpty)
         .toList();
-    if (targets.isEmpty) return 0;
+    if (targets.isEmpty) {
+      lastClipboardErrorCode = 'NO_PEERS';
+      return 0;
+    }
 
     final msg = SyncMessage.clipboardImage(
       senderId: localDeviceId,
@@ -656,17 +697,32 @@ class SyncEngine {
       byteSize: bytes.length,
     );
     final results = await Future.wait(
-      targets.map((device) => _sendClipboardMessageWithAck(device, msg)),
+      targets.map(
+        (device) => _sendClipboardMessageWithAck(
+          device,
+          msg,
+          ackTimeout: const Duration(seconds: 25),
+        ),
+      ),
     );
-    final deliveredCount = results.where((ok) => ok).length;
+    final deliveredCount = results.where((r) => r.ok).length;
+    if (deliveredCount == 0) {
+      lastClipboardErrorCode =
+          results.map((r) => r.errorCode).firstWhere((c) => c != null, orElse: () => 'UNREACHABLE');
+    }
     AppLogger.info(
       'clipboard',
-      'Broadcast image ($mimeType, ${bytes.length} bytes) to $deliveredCount/${targets.length} trusted peer(s)',
+      'Broadcast image ($mimeType, ${bytes.length} bytes) to $deliveredCount/${targets.length} trusted peer(s)'
+      '${deliveredCount == 0 && lastClipboardErrorCode != null ? " [$lastClipboardErrorCode]" : ""}',
     );
     return deliveredCount;
   }
 
-  Future<bool> _sendClipboardMessageWithAck(Device device, SyncMessage msg) async {
+  Future<({bool ok, String? errorCode})> _sendClipboardMessageWithAck(
+    Device device,
+    SyncMessage msg, {
+    Duration ackTimeout = const Duration(seconds: 10),
+  }) async {
     Socket? socket;
     StreamSubscription<String>? sub;
     try {
@@ -675,10 +731,10 @@ class SyncEngine {
         host: device.ipAddress!,
         port: device.port,
         pinnedFingerprint: device.fingerprint,
-        timeout: const Duration(seconds: 3),
+        timeout: const Duration(seconds: 6),
       );
       socket = conn.socket;
-      final ackCompleter = Completer<bool>();
+      final ackCompleter = Completer<({bool ok, String? errorCode})>();
       final lines = utf8.decoder.bind(socket).transform(const LineSplitter());
       sub = lines.listen(
         (line) {
@@ -686,19 +742,39 @@ class SyncEngine {
           try {
             final reply = SyncMessage.fromJson(line);
             if (reply.type == SyncMessageType.ack) {
-              ackCompleter.complete(true);
+              final count = reply.payload['count'] as int? ?? 1;
+              if (count > 0) {
+                ackCompleter.complete((ok: true, errorCode: null));
+              } else {
+                ackCompleter.complete((ok: false, errorCode: 'REJECTED'));
+              }
             } else if (reply.type == SyncMessageType.error) {
-              ackCompleter.complete(false);
+              final code = reply.payload['code'] as String? ?? 'PEER_ERROR';
+              AppLogger.warning(
+                'clipboard',
+                'Peer ${device.name} rejected clipboard (${msg.type}): $code',
+              );
+              ackCompleter.complete((ok: false, errorCode: code));
             }
-          } catch (_) {
-            if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+          } catch (e) {
+            if (!ackCompleter.isCompleted) {
+              ackCompleter.complete((ok: false, errorCode: 'MALFORMED_REPLY'));
+            }
           }
         },
-        onError: (_) {
-          if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+        onError: (Object e) {
+          if (!ackCompleter.isCompleted) {
+            AppLogger.warning(
+              'clipboard',
+              'Socket error sending ${msg.type} to ${device.name} (${e.runtimeType})',
+            );
+            ackCompleter.complete((ok: false, errorCode: 'SOCKET_ERROR'));
+          }
         },
         onDone: () {
-          if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+          if (!ackCompleter.isCompleted) {
+            ackCompleter.complete((ok: false, errorCode: 'CONNECTION_CLOSED'));
+          }
         },
       );
 
@@ -711,11 +787,39 @@ class SyncEngine {
       await socket.flush();
 
       return await ackCompleter.future.timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => false,
+        ackTimeout,
+        onTimeout: () {
+          AppLogger.warning(
+            'clipboard',
+            'Timed out waiting for clipboard ACK from ${device.name}',
+          );
+          return (ok: false, errorCode: 'TIMEOUT');
+        },
       );
-    } catch (_) {
-      return false;
+    } on HandshakeException catch (e) {
+      AppLogger.warning(
+        'clipboard',
+        'TLS handshake failed sending clipboard to ${device.name}: ${e.message}',
+      );
+      return (ok: false, errorCode: 'TLS_MISMATCH');
+    } on SocketException catch (e) {
+      AppLogger.warning(
+        'clipboard',
+        'Cannot reach ${device.name} (${device.ipAddress}:${device.port}) for clipboard: ${e.message}',
+      );
+      return (ok: false, errorCode: 'UNREACHABLE');
+    } on TimeoutException {
+      AppLogger.warning(
+        'clipboard',
+        'Connection timed out sending clipboard to ${device.name}',
+      );
+      return (ok: false, errorCode: 'TIMEOUT');
+    } catch (e) {
+      AppLogger.warning(
+        'clipboard',
+        'Failed to send clipboard to ${device.name} (${e.runtimeType})',
+      );
+      return (ok: false, errorCode: 'SEND_FAILED');
     } finally {
       await sub?.cancel();
       try {
@@ -803,10 +907,14 @@ class SyncEngine {
         }
 
         if (sender.trusted) {
-          // Update peer network info ONLY after mTLS certificate verification
+          // Update peer network info ONLY after TLS + RSA-SHA256 verification
+          var cleanRemoteIp = socket.remoteAddress.address;
+          if (cleanRemoteIp.startsWith('::ffff:')) {
+            cleanRemoteIp = cleanRemoteIp.substring(7);
+          }
           await _deviceRepo.updateLastSeen(
             sender.id,
-            ipAddress: socket.remoteAddress.address,
+            ipAddress: cleanRemoteIp,
           );
         }
 
@@ -824,16 +932,49 @@ class SyncEngine {
         } else if (msg.type == SyncMessageType.clipboardText) {
           final text = msg.payload['text'] as String?;
           final hash = msg.payload['hash'] as String?;
+          final localId = await _deviceRepo.getLocalDeviceId();
+          final accepts = onClipboardReceived != null &&
+              (canAcceptClipboard?.call() ?? true);
+          if (!accepts) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'CLIPBOARD_DISABLED',
+              message: 'Universal Clipboard is disabled or paused on this device',
+            ));
+            await socket.flush();
+            return;
+          }
           final isValidHash = text != null &&
+              text.isNotEmpty &&
               (hash == null ||
                   hash.isEmpty ||
                   sha256.convert(utf8.encode(text)).toString() == hash);
-          if (text != null && text.isNotEmpty && isValidHash) {
-            onClipboardReceived?.call(text, msg.senderId);
+          if (!isValidHash) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'HASH_MISMATCH',
+              message: 'Clipboard text checksum mismatch',
+            ));
+            await socket.flush();
+            return;
           }
+          final applied = onClipboardReceived!.call(text, msg.senderId);
+          if (!applied) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'CLIPBOARD_DISABLED',
+              message: 'Universal Clipboard is disabled or paused on this device',
+            ));
+            await socket.flush();
+            return;
+          }
+          AppLogger.info(
+            'clipboard',
+            'Received text (${text.length} chars) from ${sender.name}',
+          );
           _sendMsg(socket, SyncMessage.ack(
-            senderId: await _deviceRepo.getLocalDeviceId(),
-            count: isValidHash ? 1 : 0,
+            senderId: localId,
+            count: 1,
           ));
           await socket.flush();
         } else if (msg.type == SyncMessageType.clipboardImage) {
@@ -841,6 +982,17 @@ class SyncEngine {
           final mimeType = (msg.payload['mime_type'] as String?) ?? 'image/png';
           final hash = msg.payload['hash'] as String? ?? '';
           final localId = await _deviceRepo.getLocalDeviceId();
+          final acceptsImages = onClipboardImageReceived != null &&
+              (canAcceptClipboardImages?.call() ?? true);
+          if (!acceptsImages) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'CLIPBOARD_DISABLED',
+              message: 'Clipboard image sync is disabled or paused on this device',
+            ));
+            await socket.flush();
+            return;
+          }
           if (dataBase64 == null ||
               dataBase64.isEmpty ||
               dataBase64.length > ((maxClipboardImageBytes * 4) ~/ 3) + 16) {
@@ -872,11 +1024,25 @@ class SyncEngine {
             await socket.flush();
             return;
           }
+          final applied = onClipboardImageReceived!.call(
+            bytes,
+            mimeType,
+            computedHash,
+            msg.senderId,
+          );
+          if (!applied) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'CLIPBOARD_DISABLED',
+              message: 'Clipboard image sync is disabled or paused on this device',
+            ));
+            await socket.flush();
+            return;
+          }
           AppLogger.info(
             'clipboard',
             'Received image ($mimeType, ${bytes.length} bytes) from ${sender.name}',
           );
-          onClipboardImageReceived?.call(bytes, mimeType, computedHash, msg.senderId);
           _sendMsg(socket, SyncMessage.ack(
             senderId: localId,
             count: 1,

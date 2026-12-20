@@ -44,6 +44,9 @@ Future<void> main([List<String> args = const []]) async {
   final clipboardController =
       ClipboardController(syncEngine: syncController.engine);
   await clipboardController.init();
+  syncController.onPeerReachable = () {
+    clipboardController.retryPendingClipboard();
+  };
   final mediaController =
       MediaTransferController(syncEngine: syncController.engine);
   final settings = await SettingsController.load();

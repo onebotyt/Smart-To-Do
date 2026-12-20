@@ -20,6 +20,9 @@ class SyncController extends ChangeNotifier {
   String _localDeviceId = '';
   String _localDeviceName = '';
 
+  /// Callback invoked after a trusted peer completes a verified sync/reconnect.
+  VoidCallback? onPeerReachable;
+
   StreamSubscription? _discoverySub;
   Timer? _debounceTimer;
   Timer? _periodicSyncTimer;
@@ -71,6 +74,12 @@ class SyncController extends ChangeNotifier {
     return online?.name;
   }
 
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   Future<void> init() async {
     _localDeviceId = await _deviceRepo.getLocalDeviceId();
     _localDeviceName = await _deviceRepo.getLocalDeviceName();
@@ -84,22 +93,31 @@ class SyncController extends ChangeNotifier {
 
     _discoverySub = _discovery.peersStream.listen((peers) {
       _discoveredPeers = peers;
-      // Do NOT overwrite trusted device IP/port in SQLite from unauthenticated UDP beacons.
-      // Only trigger auto-sync when a known peer appears so mTLS verifies identity first.
+      // Do NOT blindly overwrite trusted device IP/port in SQLite from unauthenticated UDP beacons.
+      // Instead, if a known peer appears at a new address, probe it via pinned TLS + RSA-SHA256
+      // and update SQLite ONLY after cryptographic verification succeeds.
+      for (final peer in peers) {
+        final match = _devices.where((d) => d.id == peer.id && d.trusted).firstOrNull;
+        if (match != null &&
+            (match.ipAddress != peer.ipAddress || match.port != peer.port)) {
+          _probeUpdatedPeerAddress(match, peer.ipAddress, peer.port);
+        }
+      }
       final hasKnownOnline = peers.any((p) => _devices.any((d) => d.id == p.id && d.trusted));
       if (hasKnownOnline && !_isSyncing) {
         triggerAutoSync();
       }
-      notifyListeners();
+      _safeNotify();
     });
 
     await refreshDevices();
 
     // Instantly react when a device is paired (either incoming or outgoing)
     _engine.onDevicePaired = (device) async {
+      if (_disposed) return;
       AppLogger.info('sync', 'Device paired callback received for ${device.name} (${device.ipAddress}:${device.port})');
       await refreshDevices();
-      notifyListeners();
+      if (_disposed) return;
       await syncDevice(device);
     };
 
@@ -112,23 +130,54 @@ class SyncController extends ChangeNotifier {
     });
   }
 
+  final Map<String, DateTime> _lastAddressProbe = {};
+
+  Future<void> _probeUpdatedPeerAddress(
+    Device trustedDevice,
+    String candidateIp,
+    int candidatePort,
+  ) async {
+    final key = '${trustedDevice.id}@$candidateIp:$candidatePort';
+    final last = _lastAddressProbe[key];
+    if (last != null && DateTime.now().difference(last).inSeconds < 10) {
+      return;
+    }
+    _lastAddressProbe[key] = DateTime.now();
+
+    final candidate = trustedDevice.copyWith(
+      ipAddress: candidateIp,
+      port: candidatePort,
+    );
+    final res = await _engine.syncWithDevice(
+      candidate,
+      updateAddressOnSuccess: true,
+    );
+    if (res.success && !_disposed) {
+      AppLogger.info(
+        'sync',
+        'Verified new LAN address for ${trustedDevice.name} via pinned TLS ($candidateIp:$candidatePort)',
+      );
+      await refreshDevices();
+      onPeerReachable?.call();
+    }
+  }
+
   Future<void> refreshDevices() async {
     if (_disposed) return;
     _devices = await _deviceRepo.getAll();
-    if (_disposed) return;
-    notifyListeners();
+    _safeNotify();
   }
 
   String startPairingMode() {
     _activePairingPin = _engine.generatePairingPin();
-    notifyListeners();
+    _safeNotify();
     return _activePairingPin!;
   }
 
   void cancelPairingMode() {
     _engine.cancelPairingPin();
     _activePairingPin = null;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<PairResult> pairWithPeer({
@@ -139,7 +188,7 @@ class SyncController extends ChangeNotifier {
   }) async {
     _isSyncing = true;
     _statusMessage = 'Pairing with $host...';
-    notifyListeners();
+    _safeNotify();
 
     try {
       final res = await _engine.pairWithPeer(
@@ -153,7 +202,7 @@ class SyncController extends ChangeNotifier {
         _statusMessage = 'Paired with ${res.device?.name ?? "peer"}!';
         await refreshDevices();
         // Immediately sync after pairing
-        if (res.device != null) {
+        if (!_disposed && res.device != null) {
           await syncDevice(res.device!);
         }
       } else {
@@ -162,14 +211,17 @@ class SyncController extends ChangeNotifier {
       return res;
     } finally {
       _isSyncing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
   Future<SyncResult> syncDevice(Device device) async {
+    if (_disposed) {
+      return const SyncResult(success: false, error: 'Controller disposed');
+    }
     _isSyncing = true;
     _statusMessage = 'Syncing with ${device.name}...';
-    notifyListeners();
+    _safeNotify();
 
     try {
       final res = await _engine.syncWithDevice(device);
@@ -183,7 +235,7 @@ class SyncController extends ChangeNotifier {
       return res;
     } finally {
       _isSyncing = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -201,14 +253,14 @@ class SyncController extends ChangeNotifier {
     if (trusted.isEmpty) {
       if (!silent) {
         _statusMessage = 'No trusted devices with known IP to sync';
-        notifyListeners();
+        _safeNotify();
       }
       return;
     }
 
     if (!silent) {
       _isSyncing = true;
-      notifyListeners();
+      _safeNotify();
     }
 
     int totalSent = 0;
@@ -230,6 +282,9 @@ class SyncController extends ChangeNotifier {
       _statusMessage =
           'Sync completed ($successCount/${trusted.length} peers): $totalSent sent, $totalReceived received';
     }
+    if (successCount > 0 && !_disposed) {
+      onPeerReachable?.call();
+    }
     _isSyncing = false;
     await refreshDevices();
   }
@@ -240,6 +295,7 @@ class SyncController extends ChangeNotifier {
   }
 
   Future<void> removeDevice(String deviceId) async {
+    await _engine.removePeerCert(deviceId);
     await _deviceRepo.delete(deviceId);
     await refreshDevices();
   }
@@ -249,12 +305,13 @@ class SyncController extends ChangeNotifier {
     await _deviceRepo.setLocalDeviceName(name.trim());
     _localDeviceName = name.trim();
     _discovery.broadcastBeacon();
-    notifyListeners();
+    _safeNotify();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _engine.onDevicePaired = null;
     _debounceTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _discoverySub?.cancel();

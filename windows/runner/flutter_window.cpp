@@ -568,7 +568,16 @@ bool FlutterWindow::OnCreate() {
       }
 
       std::string out_path;
-      if (OpenClipboard(this->GetHandle())) {
+      bool clipboard_opened = false;
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        if (OpenClipboard(this->GetHandle())) {
+          clipboard_opened = true;
+          break;
+        }
+        Sleep(15);
+      }
+
+      if (clipboard_opened) {
         if (IsClipboardFormatAvailable(CF_BITMAP)) {
           HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
           if (hbmp && gdiplus_token_ != 0) {
@@ -601,10 +610,11 @@ bool FlutterWindow::OnCreate() {
           }
         }
         CloseClipboard();
+        // Only cache the sequence number when OpenClipboard actually succeeded;
+        // otherwise a transient lock from Snipping Tool/Chrome would poison this image.
+        last_clip_image_seq_ = seq;
+        last_clip_image_path_ = out_path;
       }
-
-      last_clip_image_seq_ = seq;
-      last_clip_image_path_ = out_path;
       if (out_path.empty()) {
         result->Success();
       } else {

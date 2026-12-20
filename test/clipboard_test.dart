@@ -377,5 +377,34 @@ void main() {
       expect(delivered, 0);
       expect(mockClipboardB.imageWriteCount, 0);
     });
+
+    test('Disabled receiver returns CLIPBOARD_DISABLED instead of fake ACK', () async {
+      await controllerB.setEnabled(false);
+
+      mockClipboardA.simulateLocalCopy('Should be rejected');
+      await waitUntil(() => controllerA.lastError != null);
+
+      expect(mockClipboardB.writeCount, 0);
+      expect(controllerA.syncCount, 0);
+      expect(engineA.lastClipboardErrorCode, 'CLIPBOARD_DISABLED');
+      expect(controllerA.lastError, contains('Enable Universal Clipboard'));
+    });
+
+    test('Pending clipboard text retries successfully once peer is ready', () async {
+      await controllerB.setPaused(true);
+
+      mockClipboardA.simulateLocalCopy('Deliver after resume');
+      await waitUntil(() => controllerA.lastError != null);
+      expect(mockClipboardB.writeCount, 0);
+      expect(controllerA.syncCount, 0);
+
+      await controllerB.setPaused(false);
+      final retried = await controllerA.retryPendingClipboard();
+      expect(retried, isTrue);
+      await waitUntil(() => mockClipboardB.writeCount == 1);
+
+      expect(mockClipboardB.currentText, 'Deliver after resume');
+      expect(controllerA.lastError, isNull);
+    });
   });
 }

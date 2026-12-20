@@ -26,6 +26,10 @@ class ClipboardController extends ChangeNotifier {
   // Rolling cache of recent hashes to prevent echo loops and duplicates
   final Set<String> _recentHashes = {};
 
+  // Pending unsent copy when peer was temporarily unreachable (retried on reconnect/resume)
+  String? _pendingText;
+  ClipboardImagePayload? _pendingImage;
+
   StreamSubscription<String>? _localCopySub;
   StreamSubscription<ClipboardImagePayload>? _localImageCopySub;
 
@@ -34,6 +38,9 @@ class ClipboardController extends ChangeNotifier {
     ClipboardService? clipboardService,
   })  : _syncEngine = syncEngine,
         _clipboardService = clipboardService ?? PlatformClipboardService() {
+    _syncEngine.canAcceptClipboard = () => _isEnabled && !_isPaused;
+    _syncEngine.canAcceptClipboardImages =
+        () => _isEnabled && !_isPaused && _imagesEnabled;
     _syncEngine.onClipboardReceived = _handleRemoteClipboard;
     _syncEngine.onClipboardImageReceived = _handleRemoteClipboardImage;
   }
@@ -97,6 +104,81 @@ class ClipboardController extends ChangeNotifier {
   Future<void> checkClipboardOnResume() async {
     if (!_isEnabled || _isPaused) return;
     await _clipboardService.checkNow();
+    await retryPendingClipboard();
+  }
+
+  /// Retries the most recent unsent clipboard item once a paired peer becomes reachable.
+  Future<bool> retryPendingClipboard() async {
+    if (!_isEnabled || _isPaused) return false;
+    final pendingImg = _pendingImage;
+    if (pendingImg != null && _imagesEnabled) {
+      final hash = _computeBytesHash(pendingImg.bytes);
+      if (_recentHashes.contains(hash)) {
+        _pendingImage = null;
+      } else {
+        final delivered = await _syncEngine.broadcastClipboardImage(
+          pendingImg.bytes,
+          pendingImg.mimeType,
+          hash,
+        );
+        if (delivered > 0) {
+          _pendingImage = null;
+          _recordHash(hash);
+          _lastError = null;
+          _lastSyncedAt = DateTime.now();
+          _lastContentType = 'image';
+          _syncCount++;
+          notifyListeners();
+          return true;
+        }
+        return false;
+      }
+    }
+
+    final pendingTxt = _pendingText;
+    if (pendingTxt != null && pendingTxt.trim().isNotEmpty) {
+      final hash = _computeHash(pendingTxt);
+      if (_recentHashes.contains(hash)) {
+        _pendingText = null;
+      } else {
+        final delivered =
+            await _syncEngine.broadcastClipboardText(pendingTxt, hash);
+        if (delivered > 0) {
+          _pendingText = null;
+          _recordHash(hash);
+          _lastError = null;
+          _lastSyncedAt = DateTime.now();
+          _lastContentType = 'text';
+          _syncCount++;
+          notifyListeners();
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  String _formatDeliveryError({required bool isImage}) {
+    switch (_syncEngine.lastClipboardErrorCode) {
+      case 'AUTH_FAILED':
+      case 'TLS_MISMATCH':
+        return 'Security keys changed — unpair & re-pair both devices';
+      case 'CLIPBOARD_DISABLED':
+        return isImage
+            ? 'Enable clipboard image sync on the other device'
+            : 'Enable Universal Clipboard on the other device';
+      case 'NO_PEERS':
+        return 'Pair a device first in Devices settings';
+      case 'TIMEOUT':
+        return 'Peer timed out — keep both devices awake on same Wi-Fi';
+      case 'INVALID_IMAGE':
+        return 'Clipboard image exceeds 10 MB limit';
+      case 'HASH_MISMATCH':
+        return 'Clipboard checksum mismatch — try again';
+      default:
+        return 'Waiting for a reachable paired device';
+    }
   }
 
   /// Manually reads and broadcasts the current clipboard text or image to paired peers.
@@ -114,6 +196,8 @@ class ClipboardController extends ChangeNotifier {
           hash,
         );
         if (delivered > 0) {
+          _pendingImage = null;
+          _pendingText = null;
           _recordHash(hash);
           _lastSyncedAt = DateTime.now();
           _lastContentType = 'image';
@@ -121,7 +205,8 @@ class ClipboardController extends ChangeNotifier {
           notifyListeners();
           return true;
         }
-        _lastError = 'No paired peer accepted the clipboard image';
+        _pendingImage = image;
+        _lastError = _formatDeliveryError(isImage: true);
         notifyListeners();
         return false;
       }
@@ -132,6 +217,8 @@ class ClipboardController extends ChangeNotifier {
       final hash = _computeHash(text);
       final delivered = await _syncEngine.broadcastClipboardText(text, hash);
       if (delivered > 0) {
+        _pendingText = null;
+        _pendingImage = null;
         _recordHash(hash);
         _lastSyncedAt = DateTime.now();
         _lastContentType = 'text';
@@ -139,7 +226,8 @@ class ClipboardController extends ChangeNotifier {
         notifyListeners();
         return true;
       }
-      _lastError = 'No paired peer accepted the clipboard text';
+      _pendingText = text;
+      _lastError = _formatDeliveryError(isImage: false);
       notifyListeners();
       return false;
     }
@@ -192,6 +280,8 @@ class ClipboardController extends ChangeNotifier {
     final delivered = await _syncEngine.broadcastClipboardText(text, hash);
     if (delivered > 0) {
       // Only cache hash after successful delivery so failed sends can retry
+      _pendingText = null;
+      _pendingImage = null;
       _recordHash(hash);
       _lastError = null;
       _lastSyncedAt = DateTime.now();
@@ -199,7 +289,9 @@ class ClipboardController extends ChangeNotifier {
       _syncCount++;
       notifyListeners();
     } else {
-      _lastError = 'Waiting for a reachable paired device';
+      _pendingText = text;
+      _pendingImage = null;
+      _lastError = _formatDeliveryError(isImage: false);
       notifyListeners();
     }
   }
@@ -226,6 +318,8 @@ class ClipboardController extends ChangeNotifier {
       hash,
     );
     if (delivered > 0) {
+      _pendingImage = null;
+      _pendingText = null;
       _recordHash(hash);
       _lastError = null;
       _lastSyncedAt = DateTime.now();
@@ -233,59 +327,69 @@ class ClipboardController extends ChangeNotifier {
       _syncCount++;
       notifyListeners();
     } else {
-      _lastError = 'Waiting for a reachable paired device';
+      _pendingImage = image;
+      _pendingText = null;
+      _lastError = _formatDeliveryError(isImage: true);
       notifyListeners();
     }
   }
 
-  Future<void> _handleRemoteClipboard(String text, String senderId) async {
-    if (!_isEnabled || _isPaused || text.trim().isEmpty) return;
+  bool _handleRemoteClipboard(String text, String senderId) {
+    if (!_isEnabled || _isPaused || text.trim().isEmpty) return false;
 
     final hash = _computeHash(text);
     if (_recentHashes.contains(hash)) {
-      return;
+      return true;
     }
 
     _recordHash(hash);
-    await _clipboardService.writeText(text);
+    _pendingText = null;
+    unawaited(_clipboardService.writeText(text));
 
     _lastError = null;
     _lastSyncedAt = DateTime.now();
     _lastContentType = 'text';
     _syncCount++;
     notifyListeners();
+    return true;
   }
 
-  Future<void> _handleRemoteClipboardImage(
+  bool _handleRemoteClipboardImage(
     Uint8List bytes,
     String mimeType,
     String hash,
     String senderId,
-  ) async {
-    if (!_isEnabled || _isPaused || !_imagesEnabled || bytes.isEmpty) return;
+  ) {
+    if (!_isEnabled || _isPaused || !_imagesEnabled || bytes.isEmpty) {
+      return false;
+    }
 
     final effectiveHash = hash.isNotEmpty ? hash : _computeBytesHash(bytes);
     if (_recentHashes.contains(effectiveHash)) {
-      return;
+      return true;
     }
 
     _recordHash(effectiveHash);
-    await _clipboardService.writeImage(bytes, mimeType: mimeType);
+    _pendingImage = null;
+    unawaited(_clipboardService.writeImage(bytes, mimeType: mimeType));
 
     _lastError = null;
     _lastSyncedAt = DateTime.now();
     _lastContentType = 'image';
     _syncCount++;
     notifyListeners();
+    return true;
   }
 
   @override
   void dispose() {
     if (_syncEngine.onClipboardReceived == _handleRemoteClipboard) {
       _syncEngine.onClipboardReceived = null;
+      _syncEngine.canAcceptClipboard = null;
     }
     if (_syncEngine.onClipboardImageReceived == _handleRemoteClipboardImage) {
       _syncEngine.onClipboardImageReceived = null;
+      _syncEngine.canAcceptClipboardImages = null;
     }
     _stopListening();
     _clipboardService.dispose();

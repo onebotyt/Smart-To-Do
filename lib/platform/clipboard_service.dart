@@ -64,6 +64,7 @@ class PlatformClipboardService implements ClipboardService {
   @override
   Future<void> writeText(String text) async {
     _lastSeenText = text;
+    _lastSeenImageHash = null;
     try {
       await Clipboard.setData(ClipboardData(text: text));
     } catch (_) {}
@@ -94,6 +95,7 @@ class PlatformClipboardService implements ClipboardService {
   }) async {
     final hash = sha256.convert(bytes).toString();
     _lastSeenImageHash = hash;
+    _lastSeenText = null;
     try {
       final ext = _extFromMime(mimeType);
       final target = File(
@@ -123,6 +125,7 @@ class PlatformClipboardService implements ClipboardService {
     if (_isPolling) return;
     _isPolling = true;
     try {
+      _seeded = true;
       await _pollText();
       await _pollImage();
     } finally {
@@ -134,6 +137,7 @@ class PlatformClipboardService implements ClipboardService {
     final current = await readText();
     if (current != null && current.isNotEmpty && current != _lastSeenText) {
       _lastSeenText = current;
+      _lastSeenImageHash = null;
       if (!_copyController.isClosed) {
         _copyController.add(current);
       }
@@ -142,10 +146,14 @@ class PlatformClipboardService implements ClipboardService {
 
   Future<void> _pollImage() async {
     final image = await readImage();
-    if (image == null || image.bytes.isEmpty) return;
+    if (image == null || image.bytes.isEmpty) {
+      _lastSeenImageHash = null;
+      return;
+    }
     final hash = sha256.convert(image.bytes).toString();
     if (hash != _lastSeenImageHash) {
       _lastSeenImageHash = hash;
+      _lastSeenText = null;
       if (!_imageCopyController.isClosed) {
         _imageCopyController.add(image);
       }

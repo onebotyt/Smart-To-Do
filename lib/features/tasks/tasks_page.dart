@@ -46,10 +46,23 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkPendingAction();
+      _pollClipboardAfterResume();
+    }
+  }
+
+  void _pollClipboardAfterResume() {
+    void trigger() {
+      if (!mounted) return;
       try {
         context.read<ClipboardController?>()?.checkClipboardOnResume();
       } catch (_) {}
     }
+
+    // Android 10+ may not grant input focus at the exact instant onResume fires;
+    // retry after short delays so clipboard reads succeed once focused.
+    trigger();
+    Future.delayed(const Duration(milliseconds: 350), trigger);
+    Future.delayed(const Duration(milliseconds: 900), trigger);
   }
 
   @override
