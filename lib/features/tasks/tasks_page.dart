@@ -7,6 +7,7 @@ import '../../data/models/task.dart';
 import '../../platform/floating_panel_service.dart';
 import '../../platform/update_service.dart';
 import '../../platform/window_service.dart';
+import '../clipboard/clipboard_controller.dart';
 import '../floating_panel/floating_task_panel.dart';
 import '../media_transfer/media_sharing_page.dart';
 import '../media_transfer/task_attachment_helper.dart';
@@ -15,13 +16,8 @@ import '../settings/settings_page.dart';
 import '../sync/devices_page.dart';
 import '../sync/sync_controller.dart';
 import '../update/update_dialog.dart';
-import '../monetization/ad_container_widget.dart';
 import 'task_controller.dart';
 import 'task_edit_page.dart';
-
-import '../../data/services/cloud_sync_service.dart';
-
-import '../sync/widgets/cloud_sync_status_button.dart';
 
 class TasksPage extends StatefulWidget {
   const TasksPage({super.key});
@@ -50,11 +46,9 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkPendingAction();
-      final cloudSync = context.read<CloudSyncService?>();
-      final taskCtrl = context.read<TaskController?>();
-      if (cloudSync != null && cloudSync.isAuthenticated && taskCtrl != null) {
-        cloudSync.syncWithCloud(taskCtrl.repo);
-      }
+      try {
+        context.read<ClipboardController?>()?.checkClipboardOnResume();
+      } catch (_) {}
     }
   }
 
@@ -149,18 +143,14 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
           children: [
             ClipOval(
               child: Image.asset(
-                const String.fromEnvironment('APP_EDITION') == 'ai'
-                    ? 'assets/logo_ai.png'
-                    : 'assets/logo.png',
+                'assets/logo_ai.png',
                 width: 26,
                 height: 26,
               ),
             ),
             const SizedBox(width: 8),
             const Text(
-              String.fromEnvironment('APP_EDITION') == 'ai'
-                  ? 'SyncTask AI'
-                  : 'SyncTask',
+              'SyncTask',
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
             ),
             if (!isMobile) ...[
@@ -174,7 +164,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
         ),
         actions: isMobile
             ? [
-                const CloudSyncStatusButton(),
                 _HeaderActionButton(
                   icon: Icons.swap_horizontal_circle_outlined,
                   tooltip: 'Media & File Sharing',
@@ -287,27 +276,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
                         context,
                         MaterialPageRoute(builder: (_) => const SettingsPage()),
                       );
-                    } else if (val == 'studio') {
-                      try {
-                        Process.start(
-                          Platform.resolvedExecutable,
-                          ['--studio'],
-                          mode: ProcessStartMode.detached,
-                        );
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Launching AI Engineering Studio in separate process...'),
-                            duration: Duration(seconds: 2),
-                          ),
-                        );
-                      } catch (e) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Failed to launch studio: $e'),
-                            duration: const Duration(seconds: 2),
-                          ),
-                        );
-                      }
                     }
                   },
                   itemBuilder: (ctx) => [
@@ -360,17 +328,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
                         ],
                       ),
                     ),
-                    if (const String.fromEnvironment('APP_EDITION') == 'ai' && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-                      const PopupMenuItem(
-                        value: 'studio',
-                        child: Row(
-                          children: [
-                            Icon(Icons.auto_awesome, size: 20, color: Color(0xFF6366F1)),
-                            SizedBox(width: 12),
-                            Text('AI Engineering Studio'),
-                          ],
-                        ),
-                      ),
                   ],
                 ),
                 const SizedBox(width: 4),
@@ -478,7 +435,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
               MaterialPageRoute(builder: (_) => const DevicesPage()),
             ),
           ),
-          const CloudSyncStatusButton(),
           _HeaderActionButton(
             icon: Icons.swap_horizontal_circle_outlined,
             tooltip: 'Media & File Sharing',
@@ -516,34 +472,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
               MaterialPageRoute(builder: (_) => const SettingsPage()),
             ),
           ),
-          if (const String.fromEnvironment('APP_EDITION') == 'ai' &&
-              (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-            _HeaderActionButton(
-              icon: Icons.auto_awesome,
-              tooltip: 'Launch AI Engineering Studio (Separate process)',
-              onPressed: () {
-                try {
-                  Process.start(
-                    Platform.resolvedExecutable,
-                    ['--studio'],
-                    mode: ProcessStartMode.detached,
-                  );
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Launching AI Engineering Studio in separate process...'),
-                      duration: Duration(seconds: 2),
-                    ),
-                  );
-                } catch (e) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('Failed to launch studio: $e'),
-                      duration: const Duration(seconds: 2),
-                    ),
-                  );
-                }
-              },
-            ),
           const SizedBox(width: 4),
         ],
         bottom: PreferredSize(
@@ -834,7 +762,6 @@ class _TasksPageState extends State<TasksPage> with WidgetsBindingObserver {
                         ),
                 ),
               ),
-              const ContainerizedAdWidget(isBottomBanner: true),
             ],
           ),
         ),

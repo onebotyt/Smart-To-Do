@@ -1,15 +1,15 @@
-# Install-SyncTask.ps1 - Windows App Installer for SyncTask
+# Install-SyncTask.ps1 - Windows App Installer for SyncTask AI Studio
 [CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
 
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "       Installing SyncTask on Windows" -ForegroundColor Cyan
+Write-Host "  Installing SyncTask AI Studio on Windows" -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 $sourceDir = $PSScriptRoot
-$targetDir = Join-Path $env:LOCALAPPDATA "Programs\SyncTask"
+$targetDir = Join-Path $env:LOCALAPPDATA "Programs\SyncTask AI Studio"
 
 Write-Host "[1/4] Preparing installation directory: $targetDir" -ForegroundColor Green
 if (-not (Test-Path $targetDir)) {
@@ -31,33 +31,33 @@ $ws = New-Object -ComObject WScript.Shell
 
 # Desktop shortcut
 $desktopDir = [Environment]::GetFolderPath('Desktop')
-$desktopShortcutPath = Join-Path $desktopDir "SyncTask.lnk"
+$desktopShortcutPath = Join-Path $desktopDir "SyncTask AI Studio.lnk"
 $desktopShortcut = $ws.CreateShortcut($desktopShortcutPath)
 $desktopShortcut.TargetPath = $exePath
 $desktopShortcut.WorkingDirectory = $targetDir
 $desktopShortcut.IconLocation = "$exePath,0"
-$desktopShortcut.Description = "SyncTask - Local-First Task Manager"
+$desktopShortcut.Description = "SyncTask AI Studio - Local-First AI Task Manager"
 $desktopShortcut.Save()
 Write-Host "  -> Created: $desktopShortcutPath" -ForegroundColor DarkGray
 
 # Start Menu Programs shortcut
 $programsDir = [Environment]::GetFolderPath('Programs')
-$startMenuShortcutPath = Join-Path $programsDir "SyncTask.lnk"
+$startMenuShortcutPath = Join-Path $programsDir "SyncTask AI Studio.lnk"
 $startMenuShortcut = $ws.CreateShortcut($startMenuShortcutPath)
 $startMenuShortcut.TargetPath = $exePath
 $startMenuShortcut.WorkingDirectory = $targetDir
 $startMenuShortcut.IconLocation = "$exePath,0"
-$startMenuShortcut.Description = "SyncTask - Local-First Task Manager"
+$startMenuShortcut.Description = "SyncTask AI Studio - Local-First AI Task Manager"
 $startMenuShortcut.Save()
 Write-Host "  -> Created: $startMenuShortcutPath" -ForegroundColor DarkGray
 
 Write-Host "[4/4] Registering in Windows Installed Apps..." -ForegroundColor Green
-$regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SyncTask"
+$regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SyncTaskAIStudio"
 if (-not (Test-Path $regPath)) {
     New-Item -Path $regPath -Force | Out-Null
 }
 
-Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "SyncTask"
+Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "SyncTask AI Studio"
 Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value "$exePath,0"
 Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "0.1.0"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "Girdhar Dhami (OneBotYT)"
@@ -72,7 +72,7 @@ try {
 
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host "       Installation Complete!" -ForegroundColor Cyan
-Write-Host "       Launching SyncTask..." -ForegroundColor Cyan
+Write-Host "       Launching SyncTask AI Studio..." -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 if (Test-Path $exePath) {

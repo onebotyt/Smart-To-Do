@@ -1,98 +1,122 @@
-# SyncTask Codebase Structure & Architecture
+# SyncTask AI Studio — Codebase Structure
 
-This document describes the codebase architecture of **SyncTask**, explaining how code is organized and how native hardware controls are separated between **Android** and **Windows (PC)**.
+This document maps the **actual** repository layout and every `MethodChannel` contract between Dart (`lib/platform/`), Android (Kotlin), and Windows (C++ Win32).
 
 ---
 
-## 1. High-Level Architecture Overview
+## 1. Repository Layout
 
-SyncTask is built with **Clean Architecture** principles in Flutter & Dart, with direct native platform channels:
-
-```
-synctask/
-├── android/                   # Native Android (Kotlin + Gradle)
-├── windows/                   # Native Windows (C++ Win32 Runner + CMake)
+```text
+e:\to-do\
+├── .github/workflows/build.yml   # GitHub Actions CI/CD (Android + Windows, AI Studio only)
+├── android/                      # Native Android (Kotlin + Gradle, com.synctask.aistudio)
+│   └── app/src/main/kotlin/com/synctask/synctask/
+│       ├── MainActivity.kt
+│       ├── FloatingBubbleService.kt
+│       ├── SyncTaskWidgetProvider.kt
+│       └── BootReceiver.kt
+├── windows/                      # Native Windows (C++ Win32 + Inno Setup)
+│   ├── runner/
+│   │   ├── main.cpp              # Single-instance mutex & edition args
+│   │   ├── flutter_window.cpp    # Window modes, startup, updater, native settings
+│   │   ├── win32_window.cpp
+│   │   └── resources/app_icon_ai.ico (copied to app_icon.ico)
+│   ├── installer.iss             # Inno Setup script (SyncTask AI Studio)
+│   ├── Install-SyncTask.cmd/.ps1 # Portable ZIP installer scripts
+│   └── sign.ps1                  # Self-signed Authenticode helper (not CA-signed)
+├── assets/
+│   ├── logo_ai.png               # App logo bundled in pubspec.yaml
+│   └── logo.svg
 ├── lib/
-│   ├── core/                  # Core infrastructure (Crypto, SQLite, Logger, Theme)
-│   ├── data/                  # Data layer (SQLite DAOs, Models, Repositories)
-│   ├── domain/                # Domain entities & business contracts
-│   ├── features/              # Feature modules (UI, Controllers, Dialogs)
-│   └── platform/              # Platform abstraction layer
-│       ├── common/            # Cross-platform services
-│       ├── android/           # Android-specific platform services
-│       └── windows/           # Windows-specific native Win32 services
-├── test/                      # Unit & integration tests
-└── docs/                      # Architectural & protocol documentation
+│   ├── main.dart                 # Main app entry point (AI Studio + --studio + --floating-bubble)
+│   ├── main_studio.dart          # Standalone Studio entry point
+│   ├── app/
+│   │   └── app.dart              # SyncTaskApp shell, themes, window mode switch
+│   ├── core/
+│   │   ├── capabilities.dart     # Static OS capability flags
+│   │   ├── ai/model_gateway.dart # ManagedModelGateway (Ollama HTTP + fallback)
+│   │   ├── lifecycle/            # resource_manager.dart, resource_state.dart
+│   │   └── logger/app_logger.dart# Memory ring buffer + rotating file logs + GitHub issue helper
+│   ├── data/
+│   │   ├── database/             # app_database.dart (v3), conflict_resolver.dart,
+│   │   │                         # memory_database.dart (v1), projects_database.dart (v2)
+│   │   ├── models/               # task.dart, device.dart, memory_item.dart, conflict_log_entry.dart
+│   │   └── repositories/         # task_repository.dart, device_repository.dart, memory_repository.dart
+│   ├── features/
+│   │   ├── tasks/                # tasks_page.dart, task_controller.dart, task_edit_page.dart
+│   │   ├── settings/             # settings_page.dart, settings_controller.dart,
+│   │   │                         # widgets/diagnostic_log_sheet.dart
+│   │   ├── sync/                 # sync_controller.dart, devices_page.dart, qr_scan_page.dart,
+│   │   │                         # discovery/lan_discovery.dart, models/sync_message.dart,
+│   │   │                         # transport/sync_engine.dart
+│   │   ├── clipboard/            # clipboard_controller.dart
+│   │   ├── media_transfer/       # media_sharing_page.dart, media_transfer_controller.dart,
+│   │   │                         # media_storage_helper.dart, task_attachment_helper.dart,
+│   │   │                         # models/, widgets/
+│   │   ├── floating_panel/       # desktop_floating_bubble.dart, desktop_floating_panel.dart,
+│   │   │                         # floating_bubble_overlay.dart, floating_task_panel.dart
+│   │   ├── memory/               # memory_controller.dart
+│   │   ├── sky/                  # sky_controller.dart, widgets/sky_mascot_widget.dart
+│   │   ├── studio/               # studio_app.dart, studio_dashboard_page.dart,
+│   │   │                         # project_workspace_page.dart, project_graph_service.dart,
+│   │   │                         # agent_orchestrator.dart
+│   │   └── update/               # update_dialog.dart (HTTP Range resumable downloader)
+│   └── platform/                 # Dart abstractions & OS implementations (see §2)
+├── test/                         # 19 test files (87 tests total)
+├── tool/                         # check_build.dart / .bat / .ps1 (GitHub Actions watcher)
+└── docs/                         # Project specs, architecture, security, limitations
 ```
 
----
-
-## 2. Platform Native Separation: Android vs Windows
-
-### A. Windows (PC Native Win32)
-Windows code provides full hardware and OS window control via native Win32 C++ APIs in `windows/runner/flutter_window.cpp`:
-
-1. **Window Management (`com.synctask/window`)**:
-   - `normal` mode: Standard Win32 overlapped window (`WS_OVERLAPPEDWINDOW`), always `HWND_NOTOPMOST` so file pickers and dialogs appear in the foreground.
-   - `bubble` mode: Circular borderless popup (`WS_POPUP`), masked with `CreateEllipticRgn`, pinned topmost (`HWND_TOPMOST`).
-   - `panel` mode: Rounded-rectangle popup (`WS_POPUP`), masked with `CreateRoundRectRgn(..., radius 24)`.
-   - `startDragging`: Seamless window dragging via `SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`.
-
-2. **Official Silent Update System (`com.synctask/native_update`)**:
-   - Executes Inno Setup silent updates via Win32 `ShellExecuteExW` with `SW_HIDE` and `/VERYSILENT /SUPPRESSMSGBOXES /FORCECLOSEAPPLICATIONS`.
-   - **Zero `cmd.exe` or console windows** spawn during updates.
-   - For portable ZIP builds, launches background extraction via `CreateProcessW` with `CREATE_NO_WINDOW`.
-
-3. **Hardware & Settings Controller (`com.synctask/native_settings`)**:
-   - Dispatches directly to Win32 `ShellExecuteW` for `ms-settings:bluetooth`, `ms-settings:network-wifi`, and `ms-settings:network-mobilehotspot`.
-
-4. **Auto-Start at Boot (`com.synctask/startup`)**:
-   - Writes directly to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SyncTask`.
+*(Note: there is no `lib/domain/` folder, and no `monetization/`, `auth/`, or `cloud_sync_service.dart` — those Pure-edition features were removed.)*
 
 ---
 
-### B. Android Native (Kotlin)
-Android code handles Android OS lifecycle, permissions, and background services in `android/app/src/main/kotlin/com/synctask/synctask/`:
+## 2. Platform Abstraction Layer (`lib/platform/`)
 
-1. **Overlay Bubble Service (`com.synctask/floating_panel`)**:
-   - `FloatingBubbleService.kt`: Android `SYSTEM_ALERT_WINDOW` floating overlay service with touch dragging and bubble expansion.
-
-2. **Home Screen Widgets (`com.synctask/widget`)**:
-   - `SyncTaskWidgetProvider.kt`: Android `AppWidgetProvider` for rendering task counters and priority pills directly on the Android home screen.
-
-3. **Native APK Installer (`com.synctask/installer`)**:
-   - `MainActivity.kt`: Direct native package installation prompt using `FileProvider.getUriForFile` and `ACTION_VIEW` intent with `FLAG_GRANT_READ_URI_PERMISSION`.
-
-4. **Native Settings (`com.synctask/native_settings`)**:
-   - Checks Bluetooth adapter status and launches `Settings.ACTION_BLUETOOTH_SETTINGS`, `Settings.ACTION_WIFI_SETTINGS`, or `ACTION_TETHER_SETTINGS`.
-
-5. **Boot Receiver (`BootReceiver.kt`)**:
-   - Restores floating bubble or widget state upon device reboot (`RECEIVE_BOOT_COMPLETED`).
-
----
-
-## 3. Platform Abstraction Layer (`lib/platform/`)
-
-To keep UI code completely decoupled from platform-specific code, all platform interactions go through `lib/platform/`:
-
-| Folder / File | Target OS | Description |
+| File | Scope | Notes |
 |---|---|---|
-| `lib/platform/common/native_network_service.dart` | All | Unified interface for Bluetooth, Wi-Fi, and Hotspot settings |
-| `lib/platform/common/clipboard_service.dart` | All | P2P Universal Clipboard sync monitor and broadcaster |
-| `lib/platform/common/update_service.dart` | All | GitHub Releases update checker with semver comparison |
-| `lib/platform/android/android_widget_service.dart` | Android | Updates Android home screen widget counts and tasks |
-| `lib/platform/android/android_floating_service.dart` | Android | Controls Android overlay bubble and permissions |
-| `lib/platform/android/android_installer_service.dart` | Android | Triggers Android package installer for downloaded APKs |
-| `lib/platform/windows/windows_window_service.dart` | Windows | Win32 window modes (normal, bubble, panel), topmost, drag |
-| `lib/platform/windows/windows_update_service.dart` | Windows | Silent Win32 update execution (zero console window) |
-| `lib/platform/windows/windows_settings_service.dart` | Windows | Direct Win32 `ShellExecuteW` ms-settings launcher |
-| `lib/platform/windows/windows_startup_service.dart` | Windows | Win32 registry autorun configuration |
-| `lib/platform/windows/windows_tray_service.dart` | Windows | Win32 system tray notification area icon |
+| `clipboard_service.dart` | All | Flutter `Clipboard.getData`/`setData` with 1s polling timer |
+| `update_service.dart` | All | GitHub Releases API check (`HttpClient`) + `url_launcher` fallback |
+| `floating_panel_service.dart` | Android/Win | Channel `com.synctask/floating_panel` (Windows native handler missing) |
+| `widget_service.dart` | Android | Channel `com.synctask/widget` |
+| `tray_service.dart` | Desktop | Channel `com.synctask/tray` (Windows native handler missing) |
+| `startup_service.dart` | Desktop | Channel `com.synctask/startup` |
+| `window_service.dart` | Desktop | Channel `com.synctask/window` |
+| `voice_service.dart` | Android/Win | Android `com.synctask/voice`; Windows PowerShell `System.Speech` |
+| `native_media_service.dart` | Android/Win | Android `com.synctask/media_share`; Windows PowerShell toast |
+| `native_network_service.dart` | All | Channel `com.synctask/native_settings` (duplicated in `common/native_network_service.dart`) |
+| `android/android_floating_service.dart` | Android | Wraps `com.synctask/floating_panel` |
+| `android/android_installer_service.dart` | Android | Wraps `com.synctask/installer` (`installApk` via `FileProvider`) |
+| `android/android_widget_service.dart` | Android | Wraps `com.synctask/widget` |
+| `windows/windows_window_service.dart` | Windows | Wraps `com.synctask/window` |
+| `windows/windows_update_service.dart` | Windows | Wraps `com.synctask/native_update` |
+| `windows/windows_settings_service.dart` | Windows | Wraps `com.synctask/native_settings` |
+| `windows/windows_startup_service.dart` | Windows | Wraps `com.synctask/startup` |
+| `windows/windows_tray_service.dart` | Windows | Wraps `com.synctask/tray` (no native handler yet) |
 
 ---
 
-## 4. In-App Resumable Update System (`lib/features/update/`)
+## 3. MethodChannel Contract Matrix
 
-- **HTTP 206 Partial Content Resumption**: When network drops mid-download, the client requests `Range: bytes=<downloaded>-` to resume instead of restarting from 0%.
-- **Auto-Retry with Backoff**: Automatically attempts up to 5 progressive retries on socket disconnects without discarding downloaded bytes.
-- **Fail-Safe UI**: If network drops permanently, user has one-click "Retry Download" (resumes instantly) and "Open in Browser" options.
+No `EventChannel`s are used. All 10 channels are `MethodChannel`s:
+
+| Channel | Android (`MainActivity.kt`) | Windows (`flutter_window.cpp`) | Notes |
+|---|---|---|---|
+| `com.synctask/floating_panel` | Implemented (8 methods) | **Missing** | Android never emits `onVisibilityChanged` |
+| `com.synctask/tray` | N/A | **Missing** | Dart mismatch: `dispose` vs `destroyTray` |
+| `com.synctask/widget` | Implemented (`updateWidget`) | N/A | Max 6 task titles |
+| `com.synctask/installer` | Implemented (`installApk`) | N/A | Needs path/signature/permission checks |
+| `com.synctask/native_settings` | Implemented (4 methods) | Implemented (4 methods) | Windows `isBluetoothEnabled` is stubbed `true` |
+| `com.synctask/media_share` | Implemented (`shareFile`, `getClipboardImage`) | N/A | Android only |
+| `com.synctask/voice` | Implemented (`speak`, `stop`, `startListening`) | N/A | Windows uses PowerShell TTS |
+| `com.synctask/startup` | N/A | Implemented (`isEnabled`, `setEnabled`) | `HKCU\...\Run\SyncTask` |
+| `com.synctask/window` | N/A | Implemented (8 methods + callback) | Single-HWND mode switching |
+| `com.synctask/native_update` | N/A | Implemented (`installUpdate`) | Silent EXE or PowerShell ZIP extract |
+
+---
+
+## 4. In-App Update Flow (`lib/features/update/update_dialog.dart` + `lib/platform/update_service.dart`)
+- Queries GitHub Releases API for `onebotyt/Smart-To-Do`.
+- Downloads APK/EXE/ZIP with HTTP `Range` resumption (up to 5 retries) to a temp file.
+- Triggers `com.synctask/installer` on Android or `com.synctask/native_update` on Windows.
+- *(Security gap: lacks HTTPS/host allowlist, SHA-256 checksum, and signature verification — tracked in `KNOWN_LIMITATIONS.md`.)*

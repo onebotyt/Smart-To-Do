@@ -1,21 +1,8 @@
-import java.util.Base64
-
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
-
-val dartDefinesString = project.findProperty("dart-defines") as? String
-val editionProp = project.findProperty("APP_EDITION") as? String
-val isAiEdition = editionProp == "ai" || (dartDefinesString != null && run {
-    try {
-        val decoded = String(Base64.getDecoder().decode(dartDefinesString))
-        decoded.contains("APP_EDITION=ai") || decoded.contains("APP_EDITION%3Dai")
-    } catch (e: Exception) {
-        false
-    }
-})
 
 android {
     namespace = "com.synctask.synctask"
@@ -28,10 +15,10 @@ android {
     }
 
     defaultConfig {
-        applicationId = if (isAiEdition) "com.synctask.aistudio" else "com.synctask.pure"
-        manifestPlaceholders["appName"] = if (isAiEdition) "SyncTask AI Studio" else "SyncTask"
-        manifestPlaceholders["appIcon"] = if (isAiEdition) "@mipmap/ic_launcher_ai" else "@mipmap/ic_launcher"
-        manifestPlaceholders["appIconRound"] = if (isAiEdition) "@mipmap/ic_launcher_ai_round" else "@mipmap/ic_launcher_round"
+        applicationId = "com.synctask.aistudio"
+        manifestPlaceholders["appName"] = "SyncTask AI Studio"
+        manifestPlaceholders["appIcon"] = "@mipmap/ic_launcher_ai"
+        manifestPlaceholders["appIconRound"] = "@mipmap/ic_launcher_ai_round"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

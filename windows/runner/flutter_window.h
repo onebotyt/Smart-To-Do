@@ -38,6 +38,11 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> startup_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> update_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> settings_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> media_channel_;
+
+  ULONG_PTR gdiplus_token_ = 0;
+  DWORD last_clip_image_seq_ = 0;
+  std::string last_clip_image_path_;
 
   std::string current_mode_ = "normal";
   RECT normal_rect_ = {100, 100, 1124, 820};

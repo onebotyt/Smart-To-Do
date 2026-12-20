@@ -37,15 +37,9 @@ class DeviceRepository {
     return Device.fromMap(rows.first);
   }
 
-  /// Insert or update a device (prevents duplicates with same IP).
+  /// Insert or update a device by its unique ID (does NOT delete other devices
+  /// sharing the same IP, preventing DHCP/NAT collisions or attacker eviction).
   Future<void> save(Device device) async {
-    if (device.ipAddress != null && device.ipAddress!.isNotEmpty) {
-      await _db.delete(
-        'devices',
-        where: 'ip_address = ? AND id != ?',
-        whereArgs: [device.ipAddress, device.id],
-      );
-    }
     await _db.insert(
       'devices',
       device.toMap(),

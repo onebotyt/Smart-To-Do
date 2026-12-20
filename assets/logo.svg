@@ -6,12 +6,12 @@
     </filter>
 
     <!-- 3D Layer Fold Shadow where Right Arm overlaps Left Arm -->
-    <filter id="foldShadow" x="-30%" y="-30%" width="160%" height="160%">
+    <filter id="foldShadow" x="-40%" y="-40%" width="180%" height="180%">
       <feDropShadow dx="-4" dy="5" stdDeviation="5" flood-color="#0A346E" flood-opacity="0.38" />
     </filter>
 
     <!-- Subtle Checkmark Ambient Elevation Shadow -->
-    <filter id="checkGlow" x="-20%" y="-20%" width="140%" height="140%">
+    <filter id="checkGlow" x="-40%" y="-40%" width="180%" height="180%">
       <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#185ABD" flood-opacity="0.22" />
     </filter>
 

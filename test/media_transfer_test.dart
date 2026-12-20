@@ -329,10 +329,11 @@ void main() {
       );
       expect(pairRes.success, isTrue);
 
+      final pairedB = await deviceRepoA.getById(deviceIdB);
       deviceB = Device(
         id: deviceIdB,
         name: 'Phone B',
-        fingerprint: 'fpB',
+        fingerprint: pairedB?.fingerprint ?? pairRes.device!.fingerprint,
         ipAddress: '127.0.0.1',
         port: engineB.actualPort!,
         pairedAt: DateTime.now(),

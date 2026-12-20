@@ -61,6 +61,28 @@ Future<Directory> getMediaSaveDirectory() async {
   }
 }
 
+const Set<String> _windowsReservedNames = {
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+};
+
 String sanitizeFileName(String name) {
-  return name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+  var safe = path.basename(name);
+  safe = safe.replaceAll(RegExp(r'[\x00-\x1F\\/:*?"<>|]'), '_');
+  safe = safe.replaceAll('..', '_');
+  safe = safe.trim().replaceAll(RegExp(r'\.+$'), '');
+  if (safe.isEmpty || RegExp(r'^[_.\s]+$').hasMatch(safe)) {
+    safe = 'file';
+  }
+  final stem = path.basenameWithoutExtension(safe).toUpperCase();
+  if (_windowsReservedNames.contains(stem)) {
+    safe = '_$safe';
+  }
+  if (safe.length > 180) {
+    final ext = path.extension(safe);
+    final keep = (180 - ext.length).clamp(1, 180);
+    safe = '${safe.substring(0, keep)}$ext';
+  }
+  return safe;
 }

@@ -1,8 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/control/local_control_server.dart';
 import '../../platform/floating_panel_service.dart';
 import '../../platform/update_service.dart';
 import '../../platform/window_service.dart';
@@ -12,8 +14,6 @@ import '../sync/devices_page.dart';
 import '../update/update_dialog.dart';
 import 'settings_controller.dart';
 import 'widgets/diagnostic_log_sheet.dart';
-import '../auth/google_auth_card.dart';
-import '../tasks/task_controller.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
@@ -30,9 +30,6 @@ class SettingsPage extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             children: [
-              const _Header('Cloud Backup & Account (MongoDB Atlas)'),
-              GoogleAuthCard(taskRepo: context.read<TaskController>().repo),
-
               const _Header('Sync & Devices'),
               Card(
                 child: ListTile(
@@ -254,6 +251,9 @@ class SettingsPage extends StatelessWidget {
               const _Header('Universal Clipboard Sharing'),
               const Card(child: _ClipboardSyncTile()),
 
+              const _Header('Local AI Control API'),
+              const Card(child: _ControlApiTile()),
+
               const _Header('Tasks Preferences'),
               Card(
                 child: Column(
@@ -438,17 +438,33 @@ class _ClipboardSyncTile extends StatelessWidget {
           subtitle: Text(
             clip.isEnabled
                 ? (clip.isPaused
-                    ? 'Paused • Not sharing copied text'
-                    : 'Active • Text copies sync between trusted devices')
-                : 'Disabled • Opt-in to share copied text',
+                    ? 'Paused • Not sharing copied text or images'
+                    : (clip.lastError ??
+                        (clip.syncCount > 0
+                            ? 'Active • ${clip.syncCount} synced (last: ${clip.lastContentType ?? "item"})'
+                            : 'Active • Text & images sync between trusted devices')))
+                : 'Disabled • Opt-in to share copied text & images',
           ),
           value: clip.isEnabled,
           onChanged: clip.setEnabled,
         ),
-        if (clip.isEnabled)
+        if (clip.isEnabled) ...[
+          Padding(
+            padding: const EdgeInsets.only(left: 32),
+            child: SwitchListTile(
+              secondary: const Icon(Icons.image_outlined, color: Colors.deepPurple),
+              title: const Text('Sync images & screenshots'),
+              subtitle: const Text('Share copied images up to 10 MB between devices'),
+              value: clip.imagesEnabled,
+              onChanged: clip.setImagesEnabled,
+            ),
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(68, 0, 16, 12),
-            child: Row(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 OutlinedButton.icon(
                   icon: Icon(
@@ -461,9 +477,127 @@ class _ClipboardSyncTile extends StatelessWidget {
                   ),
                   onPressed: () => clip!.setPaused(!clip.isPaused),
                 ),
-                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.sync, size: 16),
+                  label: const Text('Send now'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: clip.isPaused
+                      ? null
+                      : () async {
+                          final c = clip!;
+                          final ok = await c.sendCurrentClipboardNow();
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  ok
+                                      ? 'Clipboard (${c.lastContentType ?? "item"}) synced!'
+                                      : (c.lastError ?? 'Could not sync clipboard'),
+                                ),
+                                duration: const Duration(seconds: 2),
+                              ),
+                            );
+                          }
+                        },
+                ),
                 Text(
-                  'Plain text only • Loop protected',
+                  'Text & images • Loop protected',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Theme.of(context).colorScheme.outline,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _ControlApiTile extends StatelessWidget {
+  const _ControlApiTile();
+
+  @override
+  Widget build(BuildContext context) {
+    LocalControlServer? server;
+    try {
+      server = context.watch<LocalControlServer?>();
+    } catch (_) {
+      server = null;
+    }
+
+    if (server == null) {
+      return const ListTile(
+        leading: Icon(Icons.api_outlined, color: Colors.indigo),
+        title: Text('Local AI Control API'),
+        subtitle: Text('Not initialized'),
+      );
+    }
+
+    final api = server;
+    return Column(
+      children: [
+        SwitchListTile(
+          secondary: const Icon(Icons.api_outlined, color: Colors.indigo),
+          title: const Text('Localhost HTTP control API'),
+          subtitle: Text(
+            api.isRunning
+                ? 'Listening on ${api.baseUrl} (Bearer auth)'
+                : (api.lastError ?? 'Stopped • Enable for external local AI control'),
+          ),
+          value: api.isEnabled,
+          onChanged: api.setEnabled,
+        ),
+        if (api.isRunning)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(68, 0, 16, 12),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.copy, size: 16),
+                  label: const Text('Copy token'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: api.token));
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('API token copied to clipboard'),
+                          duration: Duration(seconds: 2),
+                        ),
+                      );
+                    }
+                  },
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Rotate token'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () async {
+                    await api.regenerateToken();
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('New API token generated'),
+                          duration: Duration(seconds: 2),
+                        ),
+                      );
+                    }
+                  },
+                ),
+                Text(
+                  '127.0.0.1 only',
                   style: TextStyle(
                     fontSize: 11,
                     color: Theme.of(context).colorScheme.outline,
@@ -529,7 +663,7 @@ class _UpdateTileState extends State<_UpdateTile> {
         ),
         alignment: Alignment.center,
         child: ClipOval(
-          child: Image.asset(const String.fromEnvironment('APP_EDITION') == 'ai' ? 'assets/logo_ai.png' : 'assets/logo.png', width: 28, height: 28),
+          child: Image.asset('assets/logo_ai.png', width: 28, height: 28),
         ),
       ),
       title: const Text('SyncTask Updates', style: TextStyle(fontWeight: FontWeight.bold)),

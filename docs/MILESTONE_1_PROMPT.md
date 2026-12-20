@@ -1,4 +1,6 @@
-# Prompt to paste into Antigravity (Milestone 1)
+# Prompt to paste into Antigravity (Milestone 1 — ARCHIVED)
+
+> **Archived:** This was the original starter prompt before the app was compiled. The repo is now **SyncTask AI Studio only** with `android/`, `windows/`, sync, clipboard, media transfer, Sky, and Studio implemented. See `AGENTS.md` and `docs/KNOWN_LIMITATIONS.md` for current status.
 
 Read AGENTS.md and every file in docs/. We are on Milestone 1.
 

@@ -325,23 +325,85 @@ class MainActivity : FlutterActivity() {
                                 val uri = item.uri
                                 if (uri != null) {
                                     val resolver = contentResolver
-                                    val type = resolver.getType(uri) ?: "image/png"
+                                    val type = resolver.getType(uri)
+                                        ?: clip.description?.getMimeType(0)
+                                        ?: "image/png"
                                     if (type.startsWith("image/")) {
-                                        val ext = if (type.contains("jpeg") || type.contains("jpg")) ".jpg" else ".png"
-                                        val tempFile = File(cacheDir, "clipboard_screenshot_${System.currentTimeMillis()}$ext")
-                                        resolver.openInputStream(uri)?.use { input ->
+                                        val ext = when {
+                                            type.contains("jpeg") || type.contains("jpg") -> ".jpg"
+                                            type.contains("webp") -> ".webp"
+                                            type.contains("gif") -> ".gif"
+                                            else -> ".png"
+                                        }
+                                        cacheDir.listFiles()?.forEach { old ->
+                                            if (old.name.startsWith("clipboard_screenshot_") || old.name.startsWith("clipboard_out.")) {
+                                                try { old.delete() } catch (_: Exception) {}
+                                            }
+                                        }
+                                        val tempFile = File(cacheDir, "clipboard_out$ext")
+                                        val copied = resolver.openInputStream(uri)?.use { input ->
                                             tempFile.outputStream().use { output ->
                                                 input.copyTo(output)
                                             }
+                                            true
+                                        } ?: false
+                                        if (copied && tempFile.exists() && tempFile.length() > 0) {
+                                            result.success(tempFile.absolutePath)
+                                            return@setMethodCallHandler
                                         }
-                                        result.success(tempFile.absolutePath)
-                                        return@setMethodCallHandler
                                     }
                                 }
                             }
                             result.success(null)
                         } catch (e: Exception) {
                             result.success(null)
+                        }
+                    }
+                    "setClipboardImage" -> {
+                        val filePath = call.argument<String>("filePath")
+                        if (filePath.isNullOrEmpty()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val file = File(filePath)
+                            if (!file.exists() || file.length() == 0L) {
+                                result.success(false)
+                                return@setMethodCallHandler
+                            }
+                            val clipDir = File(cacheDir, "clipboard_share").apply { mkdirs() }
+                            val ext = when (file.extension.lowercase(Locale.ROOT)) {
+                                "jpg", "jpeg" -> "jpg"
+                                "webp" -> "webp"
+                                "gif" -> "gif"
+                                "bmp" -> "bmp"
+                                else -> "png"
+                            }
+                            clipDir.listFiles()?.forEach { old ->
+                                try { old.delete() } catch (_: Exception) {}
+                            }
+                            val staged = File(clipDir, "clip_image.$ext")
+                            file.copyTo(staged, overwrite = true)
+
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "$packageName.fileprovider",
+                                staged
+                            )
+                            val clipManager = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            if (clipManager == null) {
+                                result.success(false)
+                                return@setMethodCallHandler
+                            }
+                            val clipData = android.content.ClipData.newUri(
+                                contentResolver,
+                                "SyncTask Image",
+                                uri
+                            )
+                            clipManager.setPrimaryClip(clipData)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
                         }
                     }
                     else -> result.notImplemented()

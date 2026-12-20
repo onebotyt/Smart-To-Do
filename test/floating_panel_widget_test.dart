@@ -66,12 +66,12 @@ void main() {
 
     // Verify initial empty state
     expect(find.text('SyncTask'), findsOneWidget);
-    expect(find.text('All caught up! 🎉'), findsOneWidget);
+    expect(find.text('All caught up!'), findsOneWidget);
     expect(find.text('Add quick task...'), findsOneWidget);
 
     // Enter a new quick task
     await tester.enterText(find.byType(TextField), 'Quick Floating Task');
-    await tester.tap(find.byIcon(Icons.add_circle));
+    await tester.tap(find.byIcon(Icons.add_circle_rounded));
     await tester.pumpAndSettle();
 
     // Verify task appears in the list
@@ -82,14 +82,14 @@ void main() {
     await tester.tap(find.byType(Checkbox).first);
     await tester.pumpAndSettle();
 
-    // In "Pending only" mode, completed task disappears
-    expect(find.text('All caught up! 🎉'), findsOneWidget);
+    // In Pending filter mode, completed task disappears
+    expect(find.text('All caught up!'), findsOneWidget);
 
-    // Toggle off "Pending only" filter
-    await tester.tap(find.text('Pending only'));
+    // Switch to All filter
+    await tester.tap(find.text('All (1)'));
     await tester.pumpAndSettle();
 
-    // Completed task is visible again with strikethrough
+    // Completed task is visible again
     expect(find.text('Quick Floating Task'), findsOneWidget);
   });
 }

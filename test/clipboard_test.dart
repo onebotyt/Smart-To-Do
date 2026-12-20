@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -8,17 +10,27 @@ import 'package:synctask/data/database/app_database.dart';
 import 'package:synctask/data/repositories/device_repository.dart';
 import 'package:synctask/data/repositories/task_repository.dart';
 import 'package:synctask/features/clipboard/clipboard_controller.dart';
+import 'package:synctask/features/sync/models/sync_message.dart';
 import 'package:synctask/features/sync/transport/sync_engine.dart';
 import 'package:synctask/platform/clipboard_service.dart';
 
 class MockClipboardService implements ClipboardService {
   final StreamController<String> _copyController =
       StreamController<String>.broadcast();
+  final StreamController<ClipboardImagePayload> _imageCopyController =
+      StreamController<ClipboardImagePayload>.broadcast();
   String? currentText;
+  ClipboardImagePayload? currentImage;
   int writeCount = 0;
+  int imageWriteCount = 0;
+  int checkNowCount = 0;
 
   @override
   Stream<String> get onLocalCopy => _copyController.stream;
+
+  @override
+  Stream<ClipboardImagePayload> get onLocalImageCopy =>
+      _imageCopyController.stream;
 
   @override
   Future<String?> readText() async => currentText;
@@ -29,9 +41,32 @@ class MockClipboardService implements ClipboardService {
     writeCount++;
   }
 
+  @override
+  Future<ClipboardImagePayload?> readImage() async => currentImage;
+
+  @override
+  Future<void> writeImage(
+    Uint8List bytes, {
+    String mimeType = 'image/png',
+  }) async {
+    currentImage = ClipboardImagePayload(bytes: bytes, mimeType: mimeType);
+    imageWriteCount++;
+  }
+
+  @override
+  Future<void> checkNow() async {
+    checkNowCount++;
+  }
+
   void simulateLocalCopy(String text) {
     currentText = text;
     _copyController.add(text);
+  }
+
+  void simulateLocalImageCopy(Uint8List bytes, {String mimeType = 'image/png'}) {
+    final payload = ClipboardImagePayload(bytes: bytes, mimeType: mimeType);
+    currentImage = payload;
+    _imageCopyController.add(payload);
   }
 
   @override
@@ -43,6 +78,7 @@ class MockClipboardService implements ClipboardService {
   @override
   void dispose() {
     _copyController.close();
+    _imageCopyController.close();
   }
 }
 
@@ -51,6 +87,20 @@ void main() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });
+
+  // Minimal valid-looking PNG header + payload bytes for testing
+  final samplePng = Uint8List.fromList([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+  ]);
+
+  Future<void> waitUntil(bool Function() cond, {Duration timeout = const Duration(seconds: 3)}) async {
+    final end = DateTime.now().add(timeout);
+    while (!cond() && DateTime.now().isBefore(end)) {
+      await Future.delayed(const Duration(milliseconds: 15));
+    }
+  }
 
   group('ClipboardController unit tests', () {
     late Directory tempDir;
@@ -91,53 +141,106 @@ void main() {
       } catch (_) {}
     });
 
-    test('Opt-in requirement: copy is ignored by default until enabled', () async {
+    test('Opt-in requirement: text and image copies ignored until enabled', () async {
       expect(controller.isEnabled, isFalse);
 
       mockClipboard.simulateLocalCopy('Secret text');
+      mockClipboard.simulateLocalImageCopy(samplePng);
       await Future.delayed(const Duration(milliseconds: 20));
 
       expect(controller.syncCount, 0);
       expect(controller.lastSyncedAt, isNull);
     });
 
-    test('Enabling sync broadcasts copy, and pausing suppresses it', () async {
+    test('Failed delivery sets error and does not poison hash cache', () async {
       await controller.setEnabled(true);
       expect(controller.isEnabled, isTrue);
 
-      // Now copying triggers broadcast (even if 0 peers connected, sync logic runs)
-      mockClipboard.simulateLocalCopy('First copy item');
-      await Future.delayed(const Duration(milliseconds: 20));
+      mockClipboard.simulateLocalCopy('Retryable text');
+      await waitUntil(() => controller.lastError != null);
+      expect(controller.syncCount, 0);
+      expect(controller.lastError, isNotNull);
 
-      // Pause sync
       await controller.setPaused(true);
       expect(controller.isPaused, isTrue);
+      mockClipboard.simulateLocalCopy('Paused text');
+      await Future.delayed(const Duration(milliseconds: 40));
+      expect(controller.syncCount, 0);
 
-      mockClipboard.simulateLocalCopy('Paused copy item');
-      await Future.delayed(const Duration(milliseconds: 20));
-
-      // Resume sync
       await controller.setPaused(false);
       expect(controller.isPaused, isFalse);
     });
 
-    test('Deduplication & loop prevention ignores duplicate and echo texts', () async {
+    test('Deduplication & loop prevention ignores echo texts and images', () async {
       await controller.setEnabled(true);
 
-      // Simulate incoming remote clipboard text from a peer
+      // Remote text
       engine.onClipboardReceived?.call('Remote copied text', 'peer-1');
       await Future.delayed(const Duration(milliseconds: 20));
-
-      // Verify written to local clipboard
       expect(mockClipboard.currentText, 'Remote copied text');
       expect(mockClipboard.writeCount, 1);
 
-      // If local clipboard listener detects the same text, it must be ignored (no echo loop!)
-      final initialCount = controller.syncCount;
+      final countAfterText = controller.syncCount;
       mockClipboard.simulateLocalCopy('Remote copied text');
       await Future.delayed(const Duration(milliseconds: 20));
+      expect(controller.syncCount, countAfterText);
 
-      expect(controller.syncCount, initialCount);
+      // Remote image
+      final imgHash = sha256.convert(samplePng).toString();
+      engine.onClipboardImageReceived?.call(samplePng, 'image/png', imgHash, 'peer-1');
+      await Future.delayed(const Duration(milliseconds: 20));
+      expect(mockClipboard.currentImage?.bytes, samplePng);
+      expect(mockClipboard.imageWriteCount, 1);
+
+      final countAfterImage = controller.syncCount;
+      mockClipboard.simulateLocalImageCopy(samplePng);
+      await Future.delayed(const Duration(milliseconds: 20));
+      expect(controller.syncCount, countAfterImage);
+    });
+
+    test('Disabling image sync ignores images while keeping text active', () async {
+      await controller.setEnabled(true);
+      await controller.setImagesEnabled(false);
+
+      final imgHash = sha256.convert(samplePng).toString();
+      engine.onClipboardImageReceived?.call(samplePng, 'image/png', imgHash, 'peer-1');
+      await Future.delayed(const Duration(milliseconds: 20));
+      expect(mockClipboard.imageWriteCount, 0);
+
+      engine.onClipboardReceived?.call('Still works', 'peer-1');
+      await Future.delayed(const Duration(milliseconds: 20));
+      expect(mockClipboard.currentText, 'Still works');
+      expect(mockClipboard.writeCount, 1);
+    });
+
+    test('checkClipboardOnResume triggers service check when active only', () async {
+      await controller.checkClipboardOnResume();
+      expect(mockClipboard.checkNowCount, 0);
+
+      await controller.setEnabled(true);
+      await controller.checkClipboardOnResume();
+      expect(mockClipboard.checkNowCount, 1);
+
+      await controller.setPaused(true);
+      await controller.checkClipboardOnResume();
+      expect(mockClipboard.checkNowCount, 1);
+    });
+
+    test('SyncMessage.clipboardImage round-trips JSON cleanly', () {
+      final hash = sha256.convert(samplePng).toString();
+      final msg = SyncMessage.clipboardImage(
+        senderId: 'dev-1',
+        dataBase64: 'AQID',
+        mimeType: 'image/png',
+        hash: hash,
+        byteSize: 3,
+      );
+      final parsed = SyncMessage.fromJson(msg.toJson());
+      expect(parsed.type, SyncMessageType.clipboardImage);
+      expect(parsed.payload['mime_type'], 'image/png');
+      expect(parsed.payload['hash'], hash);
+      expect(parsed.payload['byte_size'], 3);
+      expect(parsed.payload['data'], 'AQID');
     });
   });
 
@@ -199,7 +302,6 @@ void main() {
       );
       expect(pairRes.success, isTrue);
 
-      // Save A in B and B in A with actual loopback ports
       await deviceRepoA.updateLastSeen(
         deviceIdB,
         ipAddress: '127.0.0.1',
@@ -227,16 +329,53 @@ void main() {
       } catch (_) {}
     });
 
-    test('Device A copies text and Device B receives it over P2P socket', () async {
+    test('Device A copies text and Device B receives it over P2P socket with ACK', () async {
       expect(mockClipboardB.currentText, isNull);
 
-      // Device A copies text
       mockClipboardA.simulateLocalCopy('Copied on Device A');
-      await Future.delayed(const Duration(milliseconds: 200));
+      await waitUntil(() => mockClipboardB.writeCount == 1 && controllerA.syncCount == 1);
 
-      // Device B receives and writes to clipboard!
       expect(mockClipboardB.currentText, 'Copied on Device A');
       expect(mockClipboardB.writeCount, 1);
+      expect(controllerA.syncCount, 1);
+      expect(controllerA.lastContentType, 'text');
+      expect(controllerA.lastError, isNull);
+    });
+
+    test('Device A copies image and Device B receives exact bytes over P2P socket', () async {
+      expect(mockClipboardB.currentImage, isNull);
+
+      mockClipboardA.simulateLocalImageCopy(samplePng, mimeType: 'image/png');
+      await waitUntil(() => mockClipboardB.imageWriteCount == 1 && controllerA.syncCount == 1);
+
+      expect(mockClipboardB.currentImage?.bytes, samplePng);
+      expect(mockClipboardB.currentImage?.mimeType, 'image/png');
+      expect(mockClipboardB.imageWriteCount, 1);
+      expect(controllerA.syncCount, 1);
+      expect(controllerA.lastContentType, 'image');
+      expect(controllerB.lastContentType, 'image');
+    });
+
+    test('sendCurrentClipboardNow pushes current image manually', () async {
+      mockClipboardA.currentImage =
+          ClipboardImagePayload(bytes: samplePng, mimeType: 'image/png');
+      final ok = await controllerA.sendCurrentClipboardNow();
+      expect(ok, isTrue);
+      await waitUntil(() => mockClipboardB.imageWriteCount == 1);
+
+      expect(mockClipboardB.currentImage?.bytes, samplePng);
+      expect(mockClipboardB.imageWriteCount, 1);
+    });
+
+    test('Corrupted clipboard image hash is rejected by receiver', () async {
+      final hash = 'deadbeef' * 8;
+      final delivered = await engineA.broadcastClipboardImage(
+        samplePng,
+        'image/png',
+        hash,
+      );
+      expect(delivered, 0);
+      expect(mockClipboardB.imageWriteCount, 0);
     });
   });
 }

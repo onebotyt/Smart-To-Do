@@ -29,7 +29,7 @@ class NativeMediaService {
   /// Checks if an image / screenshot is currently on the system clipboard
   /// and returns its local cached file path, or null if none.
   static Future<String?> getClipboardImage() async {
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isWindows) {
       try {
         return await _channel.invokeMethod<String>('getClipboardImage');
       } catch (_) {
@@ -37,6 +37,25 @@ class NativeMediaService {
       }
     }
     return null;
+  }
+
+  /// Writes an image file to the system clipboard (Android FileProvider URI / Windows CF_DIB).
+  static Future<bool> setClipboardImage({
+    required String filePath,
+    String? mimeType,
+  }) async {
+    if (Platform.isAndroid || Platform.isWindows) {
+      try {
+        final res = await _channel.invokeMethod<bool>('setClipboardImage', {
+          'filePath': filePath,
+          'mimeType': mimeType ?? _guessMimeType(filePath),
+        });
+        return res ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
   }
 
   /// Sends a system notification on desktop (Windows) when media is received.

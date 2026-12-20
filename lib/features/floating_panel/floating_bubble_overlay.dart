@@ -6,9 +6,8 @@ import 'package:synctask/features/floating_panel/floating_task_panel.dart';
 import 'package:synctask/features/media_transfer/media_transfer_controller.dart';
 import 'package:synctask/features/media_transfer/widgets/media_deck_popup.dart';
 import 'package:synctask/features/settings/settings_controller.dart';
+import 'package:synctask/features/sync/sync_controller.dart';
 import 'package:synctask/features/tasks/task_controller.dart';
-import 'package:synctask/features/sky/sky_controller.dart';
-import 'package:synctask/features/sky/widgets/sky_mascot_widget.dart';
 
 class FloatingBubbleOverlay extends StatefulWidget {
   final Widget child;
@@ -75,6 +74,7 @@ class _FloatingBubbleOverlayState extends State<FloatingBubbleOverlay>
     ]).animate(_pulseController);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final mediaCtrl = context.read<MediaTransferController?>();
       if (mediaCtrl != null) {
         _mediaSubscription = mediaCtrl.onMediaReceived.listen((item) {
@@ -133,9 +133,15 @@ class _FloatingBubbleOverlayState extends State<FloatingBubbleOverlay>
     }
 
     final taskController = context.watch<TaskController>();
-    final sky = context.watch<SkyController?>();
+    SyncController? syncController;
+    try {
+      syncController = context.watch<SyncController?>();
+    } catch (_) {
+      syncController = null;
+    }
     final pendingCount =
         taskController.tasks.where((t) => !t.completed).length;
+    final isConnected = syncController?.hasConnectedDevice ?? false;
 
     final mediaCtrl = context.watch<MediaTransferController?>();
     final recentMedia = mediaCtrl?.recentReceived ?? [];
@@ -287,8 +293,6 @@ class _FloatingBubbleOverlayState extends State<FloatingBubbleOverlay>
                 onPanEnd: (_) {
                   if (_isDraggingBubble) {
                     _snapToEdge(screenSize);
-                  } else {
-                    _openPanel(screenSize, panelWidth, panelHeight);
                   }
                 },
                 onTap: () {
@@ -322,7 +326,7 @@ class _FloatingBubbleOverlayState extends State<FloatingBubbleOverlay>
                                 title: const Text('Open Tasks Panel'),
                                 onTap: () {
                                   Navigator.pop(sheetContext);
-                                  setState(() => _isExpanded = true);
+                                  _openPanel(screenSize, panelWidth, panelHeight);
                                 },
                               ),
                               ListTile(
@@ -389,20 +393,32 @@ class _FloatingBubbleOverlayState extends State<FloatingBubbleOverlay>
                       child: Stack(
                         alignment: Alignment.center,
                         children: [
-                          if (const String.fromEnvironment('APP_EDITION') == 'ai')
-                            SkyMascotWidget(
-                              size: 50,
-                              mood: sky?.mood ?? SkyMascotMood.idle,
-                            )
-                          else
-                            ClipOval(
-                              child: Image.asset(
-                                'assets/logo.png',
-                                width: 44,
-                                height: 44,
-                                fit: BoxFit.cover,
+                          ClipOval(
+                            child: Image.asset(
+                              'assets/logo_ai.png',
+                              width: 50,
+                              height: 50,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                          Positioned(
+                            right: 2,
+                            bottom: 2,
+                            child: Container(
+                              width: 10,
+                              height: 10,
+                              decoration: BoxDecoration(
+                                color: isConnected
+                                    ? const Color(0xFF22C55E)
+                                    : const Color(0xFF94A3B8),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1.5,
+                                ),
                               ),
                             ),
+                          ),
                           if (pendingCount > 0)
                             Positioned(
                               right: 0,

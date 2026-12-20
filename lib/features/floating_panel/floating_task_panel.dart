@@ -3,13 +3,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:synctask/data/models/task.dart';
+import 'package:synctask/features/clipboard/clipboard_controller.dart';
 import 'package:synctask/features/sync/sync_controller.dart';
 import 'package:synctask/features/tasks/task_controller.dart';
+
 import '../../platform/window_service.dart';
 import '../settings/settings_controller.dart';
-import '../sky/sky_controller.dart';
-import '../sky/widgets/sky_mascot_widget.dart';
-import '../../platform/voice_service.dart';
+
+enum _PanelFilter { pending, all, done }
 
 class FloatingTaskPanel extends StatefulWidget {
   final VoidCallback? onClose;
@@ -33,7 +34,7 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
   final TextEditingController _inputController = TextEditingController();
   final FocusNode _focusNode = FocusNode();
   int _selectedPriority = 1; // Normal
-  bool _onlyPending = true;
+  _PanelFilter _filter = _PanelFilter.pending;
 
   @override
   void dispose() {
@@ -56,23 +57,58 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
     _focusNode.requestFocus();
   }
 
+  Future<void> _sendClipboard(BuildContext context) async {
+    final clipCtrl = context.read<ClipboardController?>();
+    if (clipCtrl == null) return;
+    if (!clipCtrl.isEnabled || clipCtrl.isPaused) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Enable Universal Clipboard in Settings first'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final ok = await clipCtrl.sendCurrentClipboardNow();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Clipboard (${clipCtrl.lastContentType ?? "item"}) sent!'
+                : (clipCtrl.lastError ?? 'Could not send clipboard'),
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final taskController = context.watch<TaskController>();
     final syncController = context.watch<SyncController>();
     final settings = context.watch<SettingsController?>();
-    final sky = context.watch<SkyController?>();
+    ClipboardController? clipController;
+    try {
+      clipController = context.watch<ClipboardController?>();
+    } catch (_) {
+      clipController = null;
+    }
 
     final allTasks = taskController.tasks;
-    final filteredTasks = _onlyPending
-        ? allTasks.where((t) => !t.completed).toList()
-        : allTasks;
     final pendingCount = allTasks.where((t) => !t.completed).length;
+    final doneCount = allTasks.where((t) => t.completed).length;
 
-    if (sky != null && sky.syncController != syncController && !Platform.environment.containsKey('FLUTTER_TEST')) {
-      sky.attachSyncController(syncController);
-    }
+    final filteredTasks = switch (_filter) {
+      _PanelFilter.pending => allTasks.where((t) => !t.completed).toList(),
+      _PanelFilter.done => allTasks.where((t) => t.completed).toList(),
+      _PanelFilter.all => allTasks,
+    };
+
     final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final isConnected = syncController.hasConnectedDevice;
 
     return Material(
       color: Colors.transparent,
@@ -81,24 +117,24 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
         height: widget.height ?? double.infinity,
         decoration: BoxDecoration(
           color: theme.colorScheme.surface,
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(18),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.22),
-              blurRadius: 18,
-              offset: const Offset(0, 8),
+              color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.2),
+              blurRadius: 22,
+              offset: const Offset(0, 10),
             ),
           ],
           border: Border.all(
-            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.65),
             width: 1,
           ),
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(18),
           child: Column(
             children: [
-              // Panel Header (Draggable visual bar)
+              // Draggable Header
               GestureDetector(
                 onPanStart: (_) {
                   if (Platform.isWindows) {
@@ -106,305 +142,416 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
                   }
                 },
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  color: theme.colorScheme.surfaceContainerHighest,
+                  padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.7),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: theme.colorScheme.outlineVariant.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ),
                   child: Row(
                     children: [
-                    ClipOval(
-                      child: const String.fromEnvironment('APP_EDITION') == 'ai'
-                          ? const SkyMascotWidget(size: 20)
-                          : Image.asset('assets/logo.png', width: 20, height: 20),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'SyncTask',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        '$pendingCount',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                          color: theme.colorScheme.primary,
+                      ClipOval(
+                        child: Image.asset(
+                          'assets/logo_ai.png',
+                          width: 24,
+                          height: 24,
+                          fit: BoxFit.cover,
                         ),
                       ),
-                    ),
-                    if (syncController.hasConnectedDevice) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        'SyncTask',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                        ),
+                      ),
                       const SizedBox(width: 6),
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                         decoration: BoxDecoration(
-                          color: Colors.green.withValues(alpha: 0.15),
+                          color: const Color(0xFF185ABD).withValues(alpha: isDark ? 0.28 : 0.12),
                           borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: Colors.green.withValues(alpha: 0.4)),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: const BoxDecoration(
-                                color: Colors.green,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              syncController.connectedDeviceName ?? 'Connected',
-                              style: const TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.green,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    const Spacer(),
-                    // Quick Sync Button
-                    if (syncController.isSyncing)
-                      const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    else
-                      IconButton(
-                        icon: const Icon(Icons.sync, size: 18),
-                        tooltip: 'Sync now',
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () async {
-                          await syncController.syncAll();
-                          if (context.mounted) {
-                            taskController.refresh();
-                          }
-                        },
-                      ),
-                    if (settings != null)
-                      Container(
-                        margin: const EdgeInsets.symmetric(horizontal: 2),
-                        decoration: BoxDecoration(
-                          color: settings.isAlwaysOnTop
-                              ? theme.colorScheme.primaryContainer
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: settings.isAlwaysOnTop
-                                ? theme.colorScheme.primary.withValues(alpha: 0.5)
-                                : Colors.transparent,
-                            width: 1,
+                        child: Text(
+                          '$pendingCount',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: isDark ? const Color(0xFF60A5FA) : const Color(0xFF185ABD),
                           ),
                         ),
-                        child: IconButton(
+                      ),
+                      const Spacer(),
+                      // Sync button
+                      if (syncController.isSyncing)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 10),
+                          child: SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        )
+                      else
+                        IconButton(
+                          icon: const Icon(Icons.sync_rounded, size: 18),
+                          tooltip: 'Sync devices',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () async {
+                            await syncController.syncAll();
+                            if (context.mounted) {
+                              taskController.refresh();
+                            }
+                          },
+                        ),
+                      // Quick Clipboard Send button
+                      if (clipController != null)
+                        IconButton(
                           icon: Icon(
-                            settings.isAlwaysOnTop ? Icons.push_pin : Icons.push_pin_outlined,
+                            Icons.content_paste_go_outlined,
+                            size: 17,
+                            color: clipController.isEnabled && !clipController.isPaused
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.outline,
+                          ),
+                          tooltip: 'Send clipboard (text / image)',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _sendClipboard(context),
+                        ),
+                      // Pin on top toggle
+                      if (settings != null && Platform.isWindows)
+                        IconButton(
+                          icon: Icon(
+                            settings.isAlwaysOnTop
+                                ? Icons.push_pin_rounded
+                                : Icons.push_pin_outlined,
                             size: 16,
-                            color: settings.isAlwaysOnTop ? theme.colorScheme.primary : null,
+                            color: settings.isAlwaysOnTop
+                                ? theme.colorScheme.primary
+                                : null,
                           ),
                           tooltip: settings.isAlwaysOnTop
-                              ? 'Pinned on top of all apps'
-                              : 'Pin on top of all apps',
+                              ? 'Pinned on top'
+                              : 'Pin on top',
                           visualDensity: VisualDensity.compact,
-                          onPressed: () => settings.setAlwaysOnTop(!settings.isAlwaysOnTop),
+                          onPressed: () =>
+                              settings.setAlwaysOnTop(!settings.isAlwaysOnTop),
                         ),
-                      ),
-                    if (widget.onExpand != null)
-                      IconButton(
-                        icon: const Icon(Icons.open_in_full, size: 16),
-                        tooltip: 'Open main app',
-                        visualDensity: VisualDensity.compact,
-                        onPressed: widget.onExpand,
-                      ),
-                    // Options menu (Close Bubble, Open App, Exit)
-                    PopupMenuButton<String>(
-                      tooltip: 'Bubble Options',
-                      icon: const Icon(Icons.more_vert, size: 18),
-                      padding: EdgeInsets.zero,
-                      onSelected: (val) {
-                        if (val == 'open_app') {
-                          if (widget.onExpand != null) {
-                            widget.onExpand!();
-                          } else if (Platform.isWindows) {
-                            PlatformWindowService.setWindowMode(AppWindowMode.normal);
+                      // Expand button
+                      if (widget.onExpand != null)
+                        IconButton(
+                          icon: const Icon(Icons.open_in_full_rounded, size: 16),
+                          tooltip: 'Open full app',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.onExpand,
+                        ),
+                      // Options Menu
+                      PopupMenuButton<String>(
+                        tooltip: 'Options',
+                        icon: const Icon(Icons.more_vert_rounded, size: 18),
+                        padding: EdgeInsets.zero,
+                        onSelected: (val) async {
+                          if (val == 'open_app') {
+                            if (widget.onExpand != null) {
+                              widget.onExpand!();
+                            } else if (Platform.isWindows) {
+                              PlatformWindowService.setWindowMode(AppWindowMode.normal);
+                            }
+                          } else if (val == 'sync_now') {
+                            await syncController.syncAll();
+                            if (context.mounted) taskController.refresh();
+                          } else if (val == 'send_clip') {
+                            if (context.mounted) await _sendClipboard(context);
+                          } else if (val == 'toggle_pin' && settings != null) {
+                            await settings.setAlwaysOnTop(!settings.isAlwaysOnTop);
+                          } else if (val == 'close_bubble') {
+                            if (Platform.isWindows) {
+                              PlatformWindowService.setWindowMode(AppWindowMode.normal);
+                            } else {
+                              settings?.setFloatingBubbleEnabled(false);
+                              widget.onClose?.call();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Floating bubble hidden. Re-enable anytime in Settings.'),
+                                  duration: Duration(seconds: 3),
+                                ),
+                              );
+                            }
+                          } else if (val == 'exit_app') {
+                            PlatformWindowService.exitApp();
                           }
-                        } else if (val == 'close_bubble') {
-                          if (Platform.isWindows) {
-                            PlatformWindowService.setWindowMode(AppWindowMode.normal);
-                          } else {
-                            settings?.setFloatingBubbleEnabled(false);
-                            widget.onClose?.call();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('Floating bubble hidden. Re-enable anytime in Settings.'),
-                                duration: Duration(seconds: 3),
-                              ),
-                            );
-                          }
-                        } else if (val == 'exit_app') {
-                          PlatformWindowService.exitApp();
-                        }
-                      },
-                      itemBuilder: (ctx) => [
-                        const PopupMenuItem(
-                          value: 'open_app',
-                          child: Row(
-                            children: [
-                              Icon(Icons.open_in_full, size: 18),
-                              SizedBox(width: 8),
-                              Text('Open Full App'),
-                            ],
-                          ),
-                        ),
-                        const PopupMenuItem(
-                          value: 'close_bubble',
-                          child: Row(
-                            children: [
-                              Icon(Icons.visibility_off_outlined, size: 18, color: Colors.orange),
-                              SizedBox(width: 8),
-                              Text('Close Floating Bubble'),
-                            ],
-                          ),
-                        ),
-                        if (Platform.isWindows) ...[
-                          const PopupMenuDivider(),
+                        },
+                        itemBuilder: (ctx) => [
                           const PopupMenuItem(
-                            value: 'exit_app',
+                            value: 'open_app',
                             child: Row(
                               children: [
-                                Icon(Icons.power_settings_new, size: 18, color: Colors.redAccent),
+                                Icon(Icons.open_in_full_rounded, size: 18),
                                 SizedBox(width: 8),
-                                Text('Exit App', style: TextStyle(color: Colors.redAccent)),
+                                Text('Open Full App'),
                               ],
                             ),
                           ),
+                          const PopupMenuItem(
+                            value: 'sync_now',
+                            child: Row(
+                              children: [
+                                Icon(Icons.sync_rounded, size: 18),
+                                SizedBox(width: 8),
+                                Text('Sync Devices'),
+                              ],
+                            ),
+                          ),
+                          if (clipController != null)
+                            const PopupMenuItem(
+                              value: 'send_clip',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.content_paste_go_outlined, size: 18),
+                                  SizedBox(width: 8),
+                                  Text('Send Clipboard Now'),
+                                ],
+                              ),
+                            ),
+                          if (settings != null && Platform.isWindows)
+                            PopupMenuItem(
+                              value: 'toggle_pin',
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    settings.isAlwaysOnTop
+                                        ? Icons.push_pin_rounded
+                                        : Icons.push_pin_outlined,
+                                    size: 18,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(settings.isAlwaysOnTop
+                                      ? 'Unpin Window'
+                                      : 'Pin Always on Top'),
+                                ],
+                              ),
+                            ),
+                          const PopupMenuDivider(),
+                          const PopupMenuItem(
+                            value: 'close_bubble',
+                            child: Row(
+                              children: [
+                                Icon(Icons.visibility_off_outlined, size: 18, color: Colors.orange),
+                                SizedBox(width: 8),
+                                Text('Hide Floating Bubble'),
+                              ],
+                            ),
+                          ),
+                          if (Platform.isWindows)
+                            const PopupMenuItem(
+                              value: 'exit_app',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.power_settings_new_rounded, size: 18, color: Colors.redAccent),
+                                  SizedBox(width: 8),
+                                  Text('Exit SyncTask', style: TextStyle(color: Colors.redAccent)),
+                                ],
+                              ),
+                            ),
                         ],
-                      ],
-                    ),
-                    if (widget.onClose != null)
-                      IconButton(
-                        icon: const Icon(Icons.close, size: 18),
-                        tooltip: 'Collapse to bubble',
-                        visualDensity: VisualDensity.compact,
-                        onPressed: widget.onClose,
                       ),
-                  ],
+                      if (widget.onClose != null)
+                        IconButton(
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                          tooltip: 'Collapse to bubble',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.onClose,
+                        ),
+                    ],
+                  ),
                 ),
               ),
-            ),
 
-              // Sky / Jarvis Autonomous AI HUD Banner
-              if (const String.fromEnvironment('APP_EDITION') == 'ai' && sky != null) _buildJarvisHud(context, sky, allTasks),
               // Quick Input Box
               Padding(
-                padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
-                child: Row(
-                  children: [
-                    // Priority Indicator / Selector
-                    PopupMenuButton<int>(
-                      tooltip: 'Priority',
-                      initialValue: _selectedPriority,
-                      onSelected: (p) => setState(() => _selectedPriority = p),
-                      child: Container(
-                        padding: const EdgeInsets.all(6),
-                        child: Icon(
-                          Icons.flag,
-                          size: 18,
-                          color: _priorityColor(_selectedPriority),
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      PopupMenuButton<int>(
+                        tooltip: 'Priority',
+                        initialValue: _selectedPriority,
+                        onSelected: (p) => setState(() => _selectedPriority = p),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          child: Icon(
+                            Icons.flag_rounded,
+                            size: 18,
+                            color: _priorityColor(_selectedPriority),
+                          ),
+                        ),
+                        itemBuilder: (ctx) => const [
+                          PopupMenuItem(value: 2, child: Text('High Priority (Red)')),
+                          PopupMenuItem(value: 1, child: Text('Normal Priority (Amber)')),
+                          PopupMenuItem(value: 0, child: Text('Low Priority (Green)')),
+                        ],
+                      ),
+                      Expanded(
+                        child: TextField(
+                          controller: _inputController,
+                          focusNode: _focusNode,
+                          textInputAction: TextInputAction.done,
+                          onSubmitted: (_) => _submitTask(),
+                          style: const TextStyle(fontSize: 13.5),
+                          decoration: const InputDecoration(
+                            hintText: 'Add quick task...',
+                            isDense: true,
+                            contentPadding: EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+                            border: InputBorder.none,
+                          ),
                         ),
                       ),
-                      itemBuilder: (ctx) => const [
-                        PopupMenuItem(value: 2, child: Text('High Priority (Red)')),
-                        PopupMenuItem(value: 1, child: Text('Normal Priority (Orange)')),
-                        PopupMenuItem(value: 0, child: Text('Low Priority (Green)')),
-                      ],
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _inputController,
-                        focusNode: _focusNode,
-                        textInputAction: TextInputAction.done,
-                        onSubmitted: (_) => _submitTask(),
-                        decoration: const InputDecoration(
-                          hintText: 'Add quick task...',
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          border: InputBorder.none,
+                      IconButton(
+                        icon: const Icon(
+                          Icons.add_circle_rounded,
+                          color: Color(0xFF185ABD),
+                          size: 24,
                         ),
+                        tooltip: 'Add task',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _submitTask,
                       ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.add_circle, color: Colors.blue),
-                      visualDensity: VisualDensity.compact,
-                      onPressed: _submitTask,
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
 
-              // Filter row
+              // Filter chips row
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 child: Row(
                   children: [
-                    FilterChip(
-                      avatar: _onlyPending
-                          ? Icon(Icons.check, size: 14, color: theme.colorScheme.primary)
-                          : null,
-                      label: const Text('Pending only', style: TextStyle(fontSize: 11)),
-                      selected: _onlyPending,
-                      selectedColor: theme.colorScheme.primaryContainer,
-                      labelStyle: TextStyle(
-                        fontSize: 11,
-                        fontWeight: _onlyPending ? FontWeight.bold : FontWeight.normal,
-                        color: _onlyPending ? theme.colorScheme.onPrimaryContainer : null,
-                      ),
-                      side: BorderSide(
-                        color: _onlyPending
-                            ? theme.colorScheme.primary
-                            : theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
-                        width: _onlyPending ? 1.4 : 1,
-                      ),
-                      visualDensity: VisualDensity.compact,
-                      onSelected: (val) => setState(() => _onlyPending = val),
+                    _buildFilterChip(
+                      label: 'Pending ($pendingCount)',
+                      selected: _filter == _PanelFilter.pending,
+                      onTap: () => setState(() => _filter = _PanelFilter.pending),
+                      theme: theme,
                     ),
-                    const Spacer(),
-                    Text(
-                      '${filteredTasks.length} tasks',
-                      style: theme.textTheme.bodySmall?.copyWith(color: Colors.grey),
+                    const SizedBox(width: 6),
+                    _buildFilterChip(
+                      label: 'All (${allTasks.length})',
+                      selected: _filter == _PanelFilter.all,
+                      onTap: () => setState(() => _filter = _PanelFilter.all),
+                      theme: theme,
+                    ),
+                    const SizedBox(width: 6),
+                    _buildFilterChip(
+                      label: 'Done ($doneCount)',
+                      selected: _filter == _PanelFilter.done,
+                      onTap: () => setState(() => _filter = _PanelFilter.done),
+                      theme: theme,
                     ),
                   ],
                 ),
               ),
-              const Divider(height: 8),
+              const Divider(height: 6),
 
               // Task Checklist
               Expanded(
                 child: filteredTasks.isEmpty
                     ? Center(
-                        child: Text(
-                          _onlyPending ? 'All caught up! 🎉' : 'No tasks yet',
-                          style: const TextStyle(color: Colors.grey, fontSize: 13),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _filter == _PanelFilter.pending
+                                  ? Icons.check_circle_outline_rounded
+                                  : Icons.inbox_outlined,
+                              size: 36,
+                              color: theme.colorScheme.outline.withValues(alpha: 0.6),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _filter == _PanelFilter.pending
+                                  ? 'All caught up!'
+                                  : (_filter == _PanelFilter.done
+                                      ? 'No completed tasks yet'
+                                      : 'No tasks yet'),
+                              style: TextStyle(
+                                color: theme.colorScheme.outline,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
                         ),
                       )
                     : ListView.builder(
-                        padding: EdgeInsets.zero,
+                        padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
                         itemCount: filteredTasks.length,
                         itemBuilder: (context, index) {
                           final task = filteredTasks[index];
-                          return _buildTaskRow(taskController, task);
+                          return _buildTaskRow(context, taskController, task, theme);
                         },
                       ),
+              ),
+
+              // Status Footer
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+                  border: Border(
+                    top: BorderSide(
+                      color: theme.colorScheme.outlineVariant.withValues(alpha: 0.4),
+                    ),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: isConnected
+                            ? const Color(0xFF22C55E)
+                            : theme.colorScheme.outline,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        syncController.isSyncing
+                            ? 'Syncing devices...'
+                            : (isConnected
+                                ? 'Connected to ${syncController.connectedDeviceName ?? "peer"}'
+                                : 'Offline • Local SQLite'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (clipController != null && clipController.isEnabled)
+                      Icon(
+                        clipController.isPaused
+                            ? Icons.content_paste_off_outlined
+                            : Icons.content_paste_go_outlined,
+                        size: 13,
+                        color: clipController.isPaused
+                            ? theme.colorScheme.outline
+                            : theme.colorScheme.primary,
+                      ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -413,55 +560,152 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
     );
   }
 
-  Widget _buildTaskRow(TaskController controller, Task task) {
-    return InkWell(
-      onTap: () => controller.toggleComplete(task),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+  Widget _buildFilterChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+    required ThemeData theme,
+  }) {
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: selected ? FontWeight.w700 : FontWeight.normal,
+        ),
+      ),
+      selected: selected,
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+      selectedColor: theme.colorScheme.primaryContainer,
+      side: BorderSide(
+        color: selected
+            ? theme.colorScheme.primary.withValues(alpha: 0.6)
+            : theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
+      ),
+      onSelected: (_) => onTap(),
+    );
+  }
+
+  Widget _buildTaskRow(
+    BuildContext context,
+    TaskController controller,
+    Task task,
+    ThemeData theme,
+  ) {
+    final overdue = !task.completed && task.dueAt != null && _isOverdue(task.dueAt!);
+    final pColor = _priorityColor(task.priority);
+
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      decoration: BoxDecoration(
+        color: task.completed
+            ? Colors.transparent
+            : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.28),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => controller.toggleComplete(task),
         child: Row(
           children: [
+            // Priority accent bar
+            Container(
+              width: 3.5,
+              height: 36,
+              decoration: BoxDecoration(
+                color: task.completed ? pColor.withValues(alpha: 0.3) : pColor,
+                borderRadius: const BorderRadius.horizontal(left: Radius.circular(10)),
+              ),
+            ),
             Checkbox(
               value: task.completed,
               visualDensity: VisualDensity.compact,
               onChanged: (_) => controller.toggleComplete(task),
             ),
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _priorityColor(task.priority),
-              ),
-            ),
-            const SizedBox(width: 8),
             Expanded(
-              child: Text(
-                task.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13,
-                  decoration: task.completed ? TextDecoration.lineThrough : null,
-                  color: task.completed ? Colors.grey : null,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    task.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: task.completed ? FontWeight.normal : FontWeight.w500,
+                      decoration: task.completed ? TextDecoration.lineThrough : null,
+                      color: task.completed ? theme.colorScheme.outline : null,
+                    ),
+                  ),
+                  if (task.category.isNotEmpty || task.dueAt != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 1),
+                      child: Row(
+                        children: [
+                          if (task.category.isNotEmpty) ...[
+                            Text(
+                              task.category,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: theme.colorScheme.primary.withValues(alpha: 0.8),
+                              ),
+                            ),
+                            if (task.dueAt != null)
+                              Text(
+                                ' • ',
+                                style: TextStyle(fontSize: 10, color: theme.colorScheme.outline),
+                              ),
+                          ],
+                          if (task.dueAt != null)
+                            Text(
+                              _formatDueDate(task.dueAt!),
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: overdue ? FontWeight.bold : FontWeight.normal,
+                                color: overdue ? Colors.redAccent : theme.colorScheme.outline,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
             ),
-            if (task.dueAt != null)
-              Padding(
-                padding: const EdgeInsets.only(left: 4),
-                child: Text(
-                  _formatDueDate(task.dueAt!),
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: _isOverdue(task.dueAt!) ? Colors.red : Colors.grey,
-                  ),
-                ),
-              ),
             IconButton(
-              icon: const Icon(Icons.delete_outline, size: 16, color: Colors.grey),
+              icon: Icon(
+                Icons.delete_outline_rounded,
+                size: 16,
+                color: theme.colorScheme.outline,
+              ),
               visualDensity: VisualDensity.compact,
               tooltip: 'Delete task',
-              onPressed: () => controller.remove(task),
+              onPressed: () async {
+                final deleted = task;
+                await controller.remove(task);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Deleted "${deleted.title}"'),
+                      duration: const Duration(seconds: 3),
+                      action: SnackBarAction(
+                        label: 'Undo',
+                        onPressed: () => controller.create(
+                          title: deleted.title,
+                          notes: deleted.notes,
+                          dueAt: deleted.dueAt,
+                          priority: deleted.priority,
+                          category: deleted.category,
+                          recurrence: deleted.recurrence,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+              },
             ),
           ],
         ),
@@ -472,12 +716,12 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
   Color _priorityColor(int priority) {
     switch (priority) {
       case 2:
-        return Colors.red;
+        return const Color(0xFFEF4444);
       case 1:
-        return Colors.amber;
+        return const Color(0xFFF59E0B);
       case 0:
       default:
-        return Colors.green;
+        return const Color(0xFF22C55E);
     }
   }
 
@@ -492,202 +736,5 @@ class _FloatingTaskPanelState extends State<FloatingTaskPanel> {
 
   bool _isOverdue(int dueMs) {
     return dueMs < DateTime.now().millisecondsSinceEpoch;
-  }
-  Widget _buildJarvisHud(BuildContext context, SkyController sky, List<Task> allTasks) {
-    final theme = Theme.of(context);
-    final syncCtrl = context.watch<SyncController?>();
-    final spokenText = sky.lastSpokenText ?? sky.generateBriefing(allTasks);
-
-    // Determine hardware acceleration badge
-    final isWindows = Platform.isWindows;
-    final gpuPeer = syncCtrl?.discoveredPeers.where((p) => p.hasGpu || p.platform == 'windows').firstOrNull;
-    final hasConnectedPeer = gpuPeer != null || (syncCtrl?.hasConnectedDevice ?? false);
-    final String hwLabel = isWindows
-        ? '⚡ RTX 2050 (4 GB)'
-        : (gpuPeer != null
-            ? '⚡ RTX 2050 (${gpuPeer.name})'
-            : (hasConnectedPeer ? '⚡ P2P GPU Active' : '🛡️ Local AI Mode'));
-    final Color hwColor = isWindows || hasConnectedPeer
-        ? const Color(0xFF10B981)
-        : Colors.cyan;
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(10, 6, 10, 2),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: theme.colorScheme.primary.withValues(alpha: 0.25),
-          width: 1,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              SkyMascotWidget(size: 28, mood: sky.mood),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  spokenText,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 11,
-                    fontStyle: FontStyle.italic,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const SizedBox(width: 6),
-              // Voice mute/unmute toggle
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(),
-                icon: Icon(
-                  sky.isVoiceOutputEnabled ? Icons.volume_up : Icons.volume_off,
-                  size: 16,
-                  color: sky.isVoiceOutputEnabled ? theme.colorScheme.primary : Colors.grey,
-                ),
-                tooltip: sky.isVoiceOutputEnabled ? 'Voice enabled' : 'Voice muted',
-                onPressed: () {
-                  sky.isVoiceOutputEnabled = !sky.isVoiceOutputEnabled;
-                  (context as Element).markNeedsBuild();
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      ActionChip(
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.record_voice_over_outlined, size: 14),
-                        label: const Text('Briefing', style: TextStyle(fontSize: 11)),
-                        onPressed: () {
-                          sky.speakBriefing(sky.generateBriefing(allTasks));
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      ActionChip(
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.bolt, size: 14, color: Colors.amber),
-                        label: const Text('Next Task', style: TextStyle(fontSize: 11)),
-                        onPressed: () {
-                          sky.speakBriefing(sky.recommendNextAction(allTasks));
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      ActionChip(
-                        visualDensity: VisualDensity.compact,
-                        avatar: const Icon(Icons.mic, size: 14, color: Color(0xFF6366F1)),
-                        label: const Text('Command', style: TextStyle(fontSize: 11)),
-                        onPressed: () => _handleVoiceOrCommand(context, sky),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              Container(
-                margin: const EdgeInsets.only(left: 6),
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: hwColor.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: hwColor.withValues(alpha: 0.3)),
-                ),
-                child: Text(
-                  hwLabel,
-                  style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: hwColor),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _handleVoiceOrCommand(BuildContext context, SkyController sky) async {
-    if (Platform.isAndroid) {
-      final voiceService = sky.voiceService ?? NativeVoiceService.instance;
-      sky.setMood(SkyMascotMood.listening);
-      final spoken = await voiceService.startListening();
-      if (spoken != null && spoken.isNotEmpty) {
-        if (!context.mounted) return;
-        final syncCtrl = context.read<SyncController?>();
-        sky.ask(spoken, syncEngine: syncCtrl?.engine);
-        return;
-      }
-    }
-    if (context.mounted) {
-      _showAskSkyDialog(context, sky);
-    }
-  }
-
-  void _showAskSkyDialog(BuildContext context, SkyController sky) {
-    final askCtrl = TextEditingController();
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.auto_awesome, color: Color(0xFF6366F1), size: 20),
-            SizedBox(width: 8),
-            Text('Ask Sky AI', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          ],
-        ),
-        content: TextField(
-          controller: askCtrl,
-          autofocus: true,
-          decoration: InputDecoration(
-            hintText: 'e.g. What tasks should I prioritize today?',
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              icon: const Icon(Icons.mic, size: 20, color: Color(0xFF6366F1)),
-              tooltip: 'Speak Voice Command',
-              onPressed: () async {
-                final voiceService = sky.voiceService ?? NativeVoiceService.instance;
-                sky.setMood(SkyMascotMood.listening);
-                final spoken = await voiceService.startListening();
-                if (spoken != null && spoken.isNotEmpty) {
-                  askCtrl.text = spoken;
-                }
-              },
-            ),
-          ),
-          onSubmitted: (val) {
-            if (val.trim().isNotEmpty) {
-              Navigator.pop(ctx);
-              final syncCtrl = context.read<SyncController?>();
-              sky.ask(val.trim(), syncEngine: syncCtrl?.engine);
-            }
-          },
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () {
-              final val = askCtrl.text.trim();
-              if (val.isNotEmpty) {
-                Navigator.pop(ctx);
-                final syncCtrl = context.read<SyncController?>();
-                sky.ask(val, syncEngine: syncCtrl?.engine);
-              }
-            },
-            child: const Text('Ask'),
-          ),
-        ],
-      ),
-    );
   }
 }

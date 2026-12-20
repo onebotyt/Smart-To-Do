@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as path;
@@ -12,8 +13,7 @@ import 'package:synctask/data/models/task.dart';
 import 'package:synctask/data/repositories/device_repository.dart';
 import 'package:synctask/data/repositories/task_repository.dart';
 import 'package:synctask/features/sync/models/sync_message.dart';
-import 'package:synctask/core/ai/model_gateway.dart';
-import 'package:synctask/core/lifecycle/resource_manager.dart';
+import 'package:synctask/features/sync/security/tls_identity.dart';
 
 class SyncResult {
   final bool success;
@@ -47,12 +47,19 @@ class SyncEngine {
   final DeviceRepository _deviceRepo;
   final int listenPort;
 
-  ServerSocket? _serverSocket;
+  static const int maxTransferFileBytes = 500 * 1024 * 1024;
+  static const int maxTransferChunks = 10000;
+  static const int maxPairingAttempts = 5;
+  static final RegExp _safeTransferId = RegExp(r'^[a-zA-Z0-9_-]{1,80}$');
+
+  SecureServerSocket? _serverSocket;
+  TlsIdentity? _tlsIdentity;
   bool _isListening = false;
 
-  // Active pairing PIN and expiry
+  // Active pairing PIN, expiry, and brute-force counter
   String? _activePairingPin;
   DateTime? _pairingPinExpiry;
+  int _failedPairingAttempts = 0;
 
   // Replay protection: processed message IDs
   final Set<String> _processedMessageIds = {};
@@ -62,8 +69,15 @@ class SyncEngine {
       StreamController<String>.broadcast();
   Stream<String> get statusStream => _statusController.stream;
 
+  /// Max raw bytes allowed for direct clipboard image sync (10 MB).
+  static const int maxClipboardImageBytes = 10 * 1024 * 1024;
+
   /// Callback when verified clipboard text is received from a trusted peer.
   void Function(String text, String senderId)? onClipboardReceived;
+
+  /// Callback when verified clipboard image bytes are received from a trusted peer.
+  void Function(Uint8List bytes, String mimeType, String hash, String senderId)?
+      onClipboardImageReceived;
 
   /// Callback when tasks are received and applied from a peer.
   void Function()? onTasksReceived;
@@ -82,31 +96,178 @@ class SyncEngine {
   void Function(String transferId, String error)?
       onFileTransferFailed;
 
-  /// Callback when an AI query response is received from a peer device.
-  void Function(String queryId, String text, bool isComplete)? onAiResponseReceived;
-
-  /// Callback when an AI status/busy message is received from a peer.
-  void Function(String queryId, String status, String reason)? onAiStatusReceived;
-
   final Map<String, _InboundFileState> _inboundTransfers = {};
 
   SyncEngine({
     required TaskRepository taskRepo,
     required DeviceRepository deviceRepo,
     this.listenPort = 43884,
+    TlsIdentity? tlsIdentity,
   })  : _taskRepo = taskRepo,
-        _deviceRepo = deviceRepo;
+        _deviceRepo = deviceRepo,
+        _tlsIdentity = tlsIdentity;
 
   bool get isListening => _isListening;
   int? get actualPort => _serverSocket?.port;
   int get port => actualPort ?? listenPort;
+  String? get tlsFingerprint => _tlsIdentity?.fingerprint;
 
   final Map<String, DateTime> _activeQuickShareTokens = {};
 
+  static bool _constantTimeEquals(String a, String b) {
+    final ab = utf8.encode(a);
+    final bb = utf8.encode(b);
+    if (ab.length != bb.length) return false;
+    var diff = 0;
+    for (var i = 0; i < ab.length; i++) {
+      diff |= ab[i] ^ bb[i];
+    }
+    return diff == 0;
+  }
+
+  Future<TlsIdentity> _ensureTlsIdentity() async {
+    if (_tlsIdentity != null) return _tlsIdentity!;
+    final localDeviceId = await _deviceRepo.getLocalDeviceId();
+    _tlsIdentity = await TlsIdentity.loadOrCreate(deviceId: localDeviceId);
+    return _tlsIdentity!;
+  }
+
+  static const int maxAuthClockSkewMs = 120000; // 2 minutes
+
+  static Map<String, dynamic> _canonicalAuthPayload(Map<String, dynamic> payload) {
+    final copy = Map<String, dynamic>.from(payload);
+    copy.remove('_auth_ts');
+    copy.remove('_auth_sig');
+    return copy;
+  }
+
+  static String _buildCanonicalAuthString({
+    required String serverFingerprint,
+    required SyncMessage msg,
+    required int authTs,
+  }) {
+    final payloadDigest = sha256
+        .convert(utf8.encode(jsonEncode(_canonicalAuthPayload(msg.payload))))
+        .toString();
+    return 'synctask-v1|$serverFingerprint|${msg.id}|${msg.type}|${msg.senderId}|$authTs|$payloadDigest';
+  }
+
+  SyncMessage _signMessage(
+    SyncMessage msg, {
+    required String serverFingerprint,
+    required TlsIdentity identity,
+  }) {
+    final authTs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final canonical = _buildCanonicalAuthString(
+      serverFingerprint: serverFingerprint,
+      msg: msg,
+      authTs: authTs,
+    );
+    final sig = identity.sign(canonical);
+    final signedPayload = Map<String, dynamic>.from(msg.payload)
+      ..['_auth_ts'] = authTs
+      ..['_auth_sig'] = sig;
+    return SyncMessage(
+      id: msg.id,
+      protocolVersion: msg.protocolVersion,
+      type: msg.type,
+      counter: msg.counter,
+      senderId: msg.senderId,
+      payload: signedPayload,
+    );
+  }
+
+  bool _verifySignedMessage({
+    required SyncMessage msg,
+    required String peerCertPem,
+    required String expectedPeerFingerprint,
+    required TlsIdentity serverIdentity,
+    String? peerIdForCache,
+  }) {
+    try {
+      final certDer = TlsIdentity.pemToDer(peerCertPem);
+      final actualFp = TlsIdentity.fingerprintOfDer(certDer);
+      if (!_constantTimeEquals(actualFp, expectedPeerFingerprint)) {
+        return false;
+      }
+      final authTs = msg.payload['_auth_ts'];
+      final authSig = msg.payload['_auth_sig'];
+      if (authTs is! int || authSig is! String || authSig.isEmpty) {
+        return false;
+      }
+      final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      if ((nowMs - authTs).abs() > maxAuthClockSkewMs) {
+        return false;
+      }
+      final canonical = _buildCanonicalAuthString(
+        serverFingerprint: serverIdentity.fingerprint,
+        msg: msg,
+        authTs: authTs,
+      );
+      if (peerIdForCache != null) {
+        return serverIdentity.verifyPeerSignature(
+          peerId: peerIdForCache,
+          certPem: peerCertPem,
+          canonicalData: canonical,
+          signatureBase64: authSig,
+        );
+      }
+      return TlsIdentity.verifyWithCertPem(peerCertPem, canonical, authSig);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<({SecureSocket socket, String? peerFingerprint})> _connectSecure({
+    required String host,
+    required int port,
+    String? pinnedFingerprint,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final identity = await _ensureTlsIdentity();
+    final ctx = identity.createSecurityContext();
+    String? observedFingerprint;
+    final socket = await SecureSocket.connect(
+      host,
+      port,
+      context: ctx,
+      timeout: timeout,
+      onBadCertificate: (X509Certificate cert) {
+        final fp = TlsIdentity.fingerprintOfDer(cert.der);
+        observedFingerprint = fp;
+        if (pinnedFingerprint != null && pinnedFingerprint.isNotEmpty) {
+          return _constantTimeEquals(fp, pinnedFingerprint);
+        }
+        // Unpinned only during initial PIN pairing or Quick Share token auth
+        return true;
+      },
+    );
+    if (observedFingerprint == null && socket.peerCertificate != null) {
+      observedFingerprint =
+          TlsIdentity.fingerprintOfDer(socket.peerCertificate!.der);
+    }
+    if (pinnedFingerprint != null &&
+        pinnedFingerprint.isNotEmpty &&
+        (observedFingerprint == null ||
+            !_constantTimeEquals(observedFingerprint!, pinnedFingerprint))) {
+      await socket.close();
+      throw const HandshakeException('Peer TLS certificate fingerprint mismatch');
+    }
+    return (socket: socket, peerFingerprint: observedFingerprint);
+  }
+
   String generateQuickShareToken() {
-    final token = 'qs_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(999999)}';
-    _activeQuickShareTokens[token] = DateTime.now().add(const Duration(minutes: 10));
+    final rng = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final token = 'qs_$hex';
+    _activeQuickShareTokens[token] =
+        DateTime.now().add(const Duration(minutes: 10));
     return token;
+  }
+
+  void revokeQuickShareToken(String token) {
+    _activeQuickShareTokens.remove(token);
   }
 
   bool validateQuickShareToken(String? token) {
@@ -120,23 +281,33 @@ class SyncEngine {
     return true;
   }
 
-  /// Start the TCP sync server listener.
+  /// Start the mutual-TLS TCP sync server listener.
   Future<void> start() async {
     if (_isListening) return;
 
     try {
-      _serverSocket = await ServerSocket.bind(
+      final identity = await _ensureTlsIdentity();
+      final ctx = identity.createSecurityContext();
+      // Do NOT pass requestClientCertificate: true because Dart's
+      // SecureServerSocket lacks onBadCertificate and BoringSSL rejects
+      // self-signed client certs before app code runs (Dart SDK #52609).
+      // Instead, server identity is pinned via TLS cert SHA-256 and client
+      // identity is cryptographically verified per-message via channel-bound
+      // RSA-SHA256 signatures tied to this server's TLS certificate fingerprint.
+      _serverSocket = await SecureServerSocket.bind(
         InternetAddress.anyIPv4,
         listenPort,
+        ctx,
         shared: true,
       );
       _isListening = true;
       _serverSocket!.listen(_handleIncomingClient, onError: (e) {
         _statusController.add('Server socket error: $e');
       });
-      _statusController.add('Listening on port ${_serverSocket!.port}');
+      _statusController.add('Listening (TLS) on port ${_serverSocket!.port}');
     } catch (e) {
-      _statusController.add('Failed to bind server socket: $e');
+      AppLogger.error('security', 'Failed to bind TLS server socket', e);
+      _statusController.add('Failed to bind TLS server socket: $e');
     }
   }
 
@@ -147,21 +318,24 @@ class SyncEngine {
     _serverSocket = null;
   }
 
-  /// Generate a temporary 6-digit confirmation PIN for pairing.
+  /// Generate a temporary CSPRNG 6-digit confirmation PIN for pairing.
   String generatePairingPin({Duration validity = const Duration(minutes: 5)}) {
-    final rand = (100000 + (DateTime.now().microsecondsSinceEpoch % 900000)).toString();
-    _activePairingPin = rand;
+    final rng = Random.secure();
+    final pin = (100000 + rng.nextInt(900000)).toString();
+    _activePairingPin = pin;
     _pairingPinExpiry = DateTime.now().add(validity);
-    return rand;
+    _failedPairingAttempts = 0;
+    return pin;
   }
 
   /// Cancel any active pairing PIN.
   void cancelPairingPin() {
     _activePairingPin = null;
     _pairingPinExpiry = null;
+    _failedPairingAttempts = 0;
   }
 
-  /// Connect to a remote peer to initiate pairing with a 6-digit PIN code.
+  /// Connect to a remote peer over TLS to initiate pairing with a 6-digit PIN code.
   Future<PairResult> pairWithPeer({
     required String host,
     required int port,
@@ -170,22 +344,42 @@ class SyncEngine {
   }) async {
     Socket? socket;
     try {
+      final identity = await _ensureTlsIdentity();
       final localDeviceId = await _deviceRepo.getLocalDeviceId();
       final localDeviceName = await _deviceRepo.getLocalDeviceName();
-      final fingerprint = sha256.convert(utf8.encode('$localDeviceId:$pin')).toString();
 
-      AppLogger.info('pairing', 'Initiating pairing to $host:$port with PIN $pin');
-      socket = await Socket.connect(host, port, timeout: timeout);
+      AppLogger.info('pairing', 'Initiating TLS pairing to $host:$port');
+      final conn = await _connectSecure(
+        host: host,
+        port: port,
+        timeout: timeout,
+      );
+      socket = conn.socket;
+      final serverCertFingerprint = conn.peerFingerprint;
+      if (serverCertFingerprint == null || serverCertFingerprint.isEmpty) {
+        return const PairResult(
+          success: false,
+          error: 'Peer did not present a valid TLS certificate',
+        );
+      }
 
       final requestMsg = SyncMessage.pairRequest(
         senderId: localDeviceId,
         deviceName: localDeviceName,
         pairingCode: pin,
-        fingerprint: fingerprint,
+        fingerprint: identity.fingerprint,
         port: actualPort ?? 43884,
       );
+      requestMsg.payload['cert_pem'] = identity.certPem;
 
-      _sendMsg(socket, requestMsg);
+      _sendMsg(
+        socket,
+        _signMessage(
+          requestMsg,
+          serverFingerprint: serverCertFingerprint,
+          identity: identity,
+        ),
+      );
 
       final lineStream = utf8.decoder.bind(socket).transform(const LineSplitter());
       await for (final line in lineStream.timeout(timeout)) {
@@ -194,13 +388,30 @@ class SyncEngine {
 
         if (response.type == SyncMessageType.pairAccept) {
           final peerName = response.payload['name'] as String? ?? 'SyncTask Peer';
-          final peerFingerprint = response.payload['fingerprint'] as String? ?? '';
           final peerPort = response.payload['port'] as int? ?? port;
+          final serverCertPem = response.payload['cert_pem'] as String?;
+          if (serverCertPem == null || serverCertPem.isEmpty) {
+            return const PairResult(
+              success: false,
+              error: 'Peer did not provide its X.509 certificate for mutual auth',
+            );
+          }
+          final certFp = TlsIdentity.fingerprintOfDer(
+            TlsIdentity.pemToDer(serverCertPem),
+          );
+          if (!_constantTimeEquals(certFp, serverCertFingerprint)) {
+            return const PairResult(
+              success: false,
+              error: 'Peer certificate mismatch during pairing',
+            );
+          }
 
+          await identity.savePeerCert(response.senderId, serverCertPem);
           final pairedDevice = Device(
             id: response.senderId,
             name: peerName,
-            fingerprint: peerFingerprint,
+            // Pin the REAL TLS certificate DER fingerprint observed in the handshake
+            fingerprint: serverCertFingerprint,
             ipAddress: host,
             port: peerPort,
             pairedAt: DateTime.now(),
@@ -209,7 +420,7 @@ class SyncEngine {
           );
 
           await _deviceRepo.save(pairedDevice);
-          AppLogger.info('pairing', 'Pairing accepted by $peerName ($host:$peerPort)');
+          AppLogger.info('pairing', 'TLS pairing accepted by $peerName ($host:$peerPort)');
           onDevicePaired?.call(pairedDevice);
           return PairResult(success: true, device: pairedDevice);
         } else if (response.type == SyncMessageType.pairReject) {
@@ -266,20 +477,30 @@ class SyncEngine {
 
     Socket? socket;
     try {
+      final identity = await _ensureTlsIdentity();
       final localDeviceId = await _deviceRepo.getLocalDeviceId();
       final localDeviceName = await _deviceRepo.getLocalDeviceName();
 
-      socket = await Socket.connect(
-        host,
-        device.port,
+      final conn = await _connectSecure(
+        host: host,
+        port: device.port,
+        pinnedFingerprint: device.fingerprint,
         timeout: const Duration(seconds: 6),
       );
+      socket = conn.socket;
 
-      // 1. Send Hello
-      _sendMsg(socket, SyncMessage.hello(
-        senderId: localDeviceId,
-        deviceName: localDeviceName,
-      ));
+      // 1. Send Hello (signed & bound to server's pinned TLS cert fingerprint)
+      _sendMsg(
+        socket,
+        _signMessage(
+          SyncMessage.hello(
+            senderId: localDeviceId,
+            deviceName: localDeviceName,
+          ),
+          serverFingerprint: device.fingerprint,
+          identity: identity,
+        ),
+      );
 
       // Build local version vector
       final localTasks = await _taskRepo.getAll(includeDeleted: true);
@@ -304,11 +525,18 @@ class SyncEngine {
         }
 
         if (msg.type == SyncMessageType.hello) {
-          // 2. Peer replied hello; send our version vector
-          _sendMsg(socket, SyncMessage.versionVector(
-            senderId: localDeviceId,
-            vector: localVector.map((k, v) => MapEntry(k, 0)), // legacy fallback
-          )..payload['vvector'] = localVector);
+          // 2. Peer replied hello; send our signed version vector
+          _sendMsg(
+            socket,
+            _signMessage(
+              SyncMessage.versionVector(
+                senderId: localDeviceId,
+                vector: localVector.map((k, v) => MapEntry(k, 0)), // legacy fallback
+              )..payload['vvector'] = localVector,
+              serverFingerprint: device.fingerprint,
+              identity: identity,
+            ),
+          );
         } else if (msg.type == SyncMessageType.changes) {
           // 3. Inbound delta from server
           final tasksRaw = msg.payload['tasks'] as List<dynamic>? ?? [];
@@ -338,10 +566,17 @@ class SyncEngine {
           }
 
           changesSentCount = clientDelta.length;
-          _sendMsg(socket, SyncMessage.changes(
-            senderId: localDeviceId,
-            tasks: clientDelta,
-          ));
+          _sendMsg(
+            socket,
+            _signMessage(
+              SyncMessage.changes(
+                senderId: localDeviceId,
+                tasks: clientDelta,
+              ),
+              serverFingerprint: device.fingerprint,
+              identity: identity,
+            ),
+          );
         } else if (msg.type == SyncMessageType.ack) {
           // 5. Server acknowledged our changes; sync complete!
           break;
@@ -367,39 +602,129 @@ class SyncEngine {
   }
 
   /// Broadcast copied text to all trusted paired devices over local network.
+  /// Flushes the socket and waits briefly for peer ACK so payloads are not truncated on close.
   Future<int> broadcastClipboardText(String text, String hash) async {
     final trusted = await _deviceRepo.getTrustedDevices();
     final localDeviceId = await _deviceRepo.getLocalDeviceId();
-    int deliveredCount = 0;
+    final targets = trusted
+        .where((d) => d.ipAddress != null && d.ipAddress!.isNotEmpty)
+        .toList();
+    if (targets.isEmpty) return 0;
 
-    for (final device in trusted) {
-      if (device.ipAddress == null || device.ipAddress!.isEmpty) continue;
-      Socket? socket;
-      try {
-        socket = await Socket.connect(
-          device.ipAddress!,
-          device.port,
-          timeout: const Duration(seconds: 3),
-        );
-        final msg = SyncMessage.clipboardText(
-          senderId: localDeviceId,
-          text: text,
-          hash: hash,
-        );
-        _sendMsg(socket, msg);
-        deliveredCount++;
-      } catch (_) {
-        // Silently ignore unreachable peers for real-time clipboard sync
-      } finally {
-        try {
-          await socket?.close();
-        } catch (_) {}
-      }
-    }
+    final msg = SyncMessage.clipboardText(
+      senderId: localDeviceId,
+      text: text,
+      hash: hash,
+    );
+    final results = await Future.wait(
+      targets.map((device) => _sendClipboardMessageWithAck(device, msg)),
+    );
+    final deliveredCount = results.where((ok) => ok).length;
+    AppLogger.info(
+      'clipboard',
+      'Broadcast text (${text.length} chars) to $deliveredCount/${targets.length} trusted peer(s)',
+    );
     return deliveredCount;
   }
 
-  /// Handle incoming client connection to the server.
+  /// Broadcast copied image bytes to all trusted paired devices over local network.
+  Future<int> broadcastClipboardImage(
+    Uint8List bytes,
+    String mimeType,
+    String hash,
+  ) async {
+    if (bytes.isEmpty || bytes.length > maxClipboardImageBytes) {
+      AppLogger.warning(
+        'clipboard',
+        'Skipped clipboard image broadcast: invalid size (${bytes.length} bytes)',
+      );
+      return 0;
+    }
+
+    final trusted = await _deviceRepo.getTrustedDevices();
+    final localDeviceId = await _deviceRepo.getLocalDeviceId();
+    final targets = trusted
+        .where((d) => d.ipAddress != null && d.ipAddress!.isNotEmpty)
+        .toList();
+    if (targets.isEmpty) return 0;
+
+    final msg = SyncMessage.clipboardImage(
+      senderId: localDeviceId,
+      dataBase64: base64Encode(bytes),
+      mimeType: mimeType,
+      hash: hash,
+      byteSize: bytes.length,
+    );
+    final results = await Future.wait(
+      targets.map((device) => _sendClipboardMessageWithAck(device, msg)),
+    );
+    final deliveredCount = results.where((ok) => ok).length;
+    AppLogger.info(
+      'clipboard',
+      'Broadcast image ($mimeType, ${bytes.length} bytes) to $deliveredCount/${targets.length} trusted peer(s)',
+    );
+    return deliveredCount;
+  }
+
+  Future<bool> _sendClipboardMessageWithAck(Device device, SyncMessage msg) async {
+    Socket? socket;
+    StreamSubscription<String>? sub;
+    try {
+      final identity = await _ensureTlsIdentity();
+      final conn = await _connectSecure(
+        host: device.ipAddress!,
+        port: device.port,
+        pinnedFingerprint: device.fingerprint,
+        timeout: const Duration(seconds: 3),
+      );
+      socket = conn.socket;
+      final ackCompleter = Completer<bool>();
+      final lines = utf8.decoder.bind(socket).transform(const LineSplitter());
+      sub = lines.listen(
+        (line) {
+          if (line.trim().isEmpty || ackCompleter.isCompleted) return;
+          try {
+            final reply = SyncMessage.fromJson(line);
+            if (reply.type == SyncMessageType.ack) {
+              ackCompleter.complete(true);
+            } else if (reply.type == SyncMessageType.error) {
+              ackCompleter.complete(false);
+            }
+          } catch (_) {
+            if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+          }
+        },
+        onError: (_) {
+          if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+        },
+        onDone: () {
+          if (!ackCompleter.isCompleted) ackCompleter.complete(false);
+        },
+      );
+
+      final signedMsg = _signMessage(
+        msg,
+        serverFingerprint: device.fingerprint,
+        identity: identity,
+      );
+      socket.write('${signedMsg.toJson()}\n');
+      await socket.flush();
+
+      return await ackCompleter.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => false,
+      );
+    } catch (_) {
+      return false;
+    } finally {
+      await sub?.cancel();
+      try {
+        await socket?.close();
+      } catch (_) {}
+    }
+  }
+
+  /// Handle incoming client connection to the TLS server.
   void _handleIncomingClient(Socket socket) {
     final lines = utf8.decoder.bind(socket).transform(const LineSplitter());
     StreamSubscription<String>? sub;
@@ -410,31 +735,41 @@ class SyncEngine {
       try {
         final msg = SyncMessage.fromJson(line);
 
-        // Replay attack check
-        if (_processedMessageIds.contains(msg.id)) {
-          return;
-        }
-        _processedMessageIds.add(msg.id);
-        if (_processedMessageIds.length > 2000) {
-          _processedMessageIds.remove(_processedMessageIds.first);
-        }
-
-        // Handle Pairing Request
+        // Handle Pairing Request (over TLS with PIN + proof-of-possession signature)
         if (msg.type == SyncMessageType.pairRequest) {
           await _handlePairRequest(socket, msg);
           return;
         }
 
-        // For all other messages, verify device trust
+        // For all other messages, verify device trust AND channel-bound RSA-SHA256 signature
+        final serverIdentity = await _ensureTlsIdentity();
         Device? sender = await _deviceRepo.getById(msg.senderId);
         final quickShareToken = msg.payload['quick_share_token'] as String?;
-        final isQuickShare = quickShareToken != null && validateQuickShareToken(quickShareToken);
+        final isQuickShare =
+            quickShareToken != null && validateQuickShareToken(quickShareToken);
 
-        if (sender == null || !sender.trusted) {
-          if (isQuickShare && (msg.type == SyncMessageType.fileMeta || msg.type == SyncMessageType.fileChunk)) {
+        bool isTrustedWithValidSig = false;
+        if (sender != null && sender.trusted && sender.fingerprint.isNotEmpty) {
+          final peerCertPem = await serverIdentity.loadPeerCert(sender.id);
+          if (peerCertPem != null && peerCertPem.isNotEmpty) {
+            isTrustedWithValidSig = _verifySignedMessage(
+              msg: msg,
+              peerCertPem: peerCertPem,
+              expectedPeerFingerprint: sender.fingerprint,
+              serverIdentity: serverIdentity,
+              peerIdForCache: sender.id,
+            );
+          }
+        }
+
+        if (!isTrustedWithValidSig || sender == null) {
+          if (isQuickShare &&
+              (msg.type == SyncMessageType.fileMeta ||
+                  msg.type == SyncMessageType.fileChunk)) {
             sender = Device(
               id: msg.senderId,
-              name: (msg.payload['sender_name'] as String?) ?? 'Quick Share Sender',
+              name: (msg.payload['sender_name'] as String?) ??
+                  'Quick Share Sender',
               fingerprint: 'quickshare-${msg.senderId}',
               pairedAt: DateTime.now(),
               trusted: false,
@@ -443,18 +778,32 @@ class SyncEngine {
               port: socket.remotePort,
             );
           } else {
+            AppLogger.warning(
+              'security',
+              'Rejected unauthenticated/invalid-signature TLS peer (${socket.remoteAddress.address})',
+            );
             _sendMsg(socket, SyncMessage.error(
               senderId: await _deviceRepo.getLocalDeviceId(),
               code: 'AUTH_FAILED',
-              message: 'Device is not paired or has been revoked',
+              message: 'Device is not paired, revoked, or failed mutual authentication',
             ));
+            await socket.flush();
             await socket.close();
             return;
           }
         }
 
+        // Replay attack check AFTER authentication so unauthenticated peers cannot evict cache
+        if (_processedMessageIds.contains(msg.id)) {
+          return;
+        }
+        _processedMessageIds.add(msg.id);
+        if (_processedMessageIds.length > 2000) {
+          _processedMessageIds.remove(_processedMessageIds.first);
+        }
+
         if (sender.trusted) {
-          // Update peer network info
+          // Update peer network info ONLY after mTLS certificate verification
           await _deviceRepo.updateLastSeen(
             sender.id,
             ipAddress: socket.remoteAddress.address,
@@ -474,39 +823,81 @@ class SyncEngine {
           await _handleInboundChanges(socket, msg);
         } else if (msg.type == SyncMessageType.clipboardText) {
           final text = msg.payload['text'] as String?;
-          if (text != null && text.isNotEmpty) {
+          final hash = msg.payload['hash'] as String?;
+          final isValidHash = text != null &&
+              (hash == null ||
+                  hash.isEmpty ||
+                  sha256.convert(utf8.encode(text)).toString() == hash);
+          if (text != null && text.isNotEmpty && isValidHash) {
             onClipboardReceived?.call(text, msg.senderId);
           }
           _sendMsg(socket, SyncMessage.ack(
             senderId: await _deviceRepo.getLocalDeviceId(),
+            count: isValidHash ? 1 : 0,
+          ));
+          await socket.flush();
+        } else if (msg.type == SyncMessageType.clipboardImage) {
+          final dataBase64 = msg.payload['data'] as String?;
+          final mimeType = (msg.payload['mime_type'] as String?) ?? 'image/png';
+          final hash = msg.payload['hash'] as String? ?? '';
+          final localId = await _deviceRepo.getLocalDeviceId();
+          if (dataBase64 == null ||
+              dataBase64.isEmpty ||
+              dataBase64.length > ((maxClipboardImageBytes * 4) ~/ 3) + 16) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'INVALID_IMAGE',
+              message: 'Clipboard image missing or exceeds max size',
+            ));
+            await socket.flush();
+            return;
+          }
+          final bytes = Uint8List.fromList(base64Decode(dataBase64));
+          if (bytes.isEmpty || bytes.length > maxClipboardImageBytes) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'INVALID_IMAGE',
+              message: 'Clipboard image exceeds max size',
+            ));
+            await socket.flush();
+            return;
+          }
+          final computedHash = sha256.convert(bytes).toString();
+          if (hash.isNotEmpty && computedHash != hash) {
+            _sendMsg(socket, SyncMessage.error(
+              senderId: localId,
+              code: 'HASH_MISMATCH',
+              message: 'Clipboard image checksum mismatch',
+            ));
+            await socket.flush();
+            return;
+          }
+          AppLogger.info(
+            'clipboard',
+            'Received image ($mimeType, ${bytes.length} bytes) from ${sender.name}',
+          );
+          onClipboardImageReceived?.call(bytes, mimeType, computedHash, msg.senderId);
+          _sendMsg(socket, SyncMessage.ack(
+            senderId: localId,
             count: 1,
           ));
+          await socket.flush();
         } else if (msg.type == SyncMessageType.ack) {
           await _taskRepo.markChangesSynced();
         } else if (msg.type == SyncMessageType.fileMeta) {
           await _handleInboundFileMeta(socket, msg, sender);
         } else if (msg.type == SyncMessageType.fileChunk) {
           await _handleInboundFileChunk(socket, msg);
-        } else if (msg.type == SyncMessageType.aiQuery) {
-          await _handleInboundAiQuery(socket, msg);
-        } else if (msg.type == SyncMessageType.aiResponse) {
-          final qId = msg.payload['query_id'] as String? ?? '';
-          final text = msg.payload['text'] as String? ?? '';
-          final complete = msg.payload['is_complete'] as bool? ?? true;
-          onAiResponseReceived?.call(qId, text, complete);
-        } else if (msg.type == SyncMessageType.aiStatus) {
-          final qId = msg.payload['query_id'] as String? ?? '';
-          final status = msg.payload['status'] as String? ?? 'busy';
-          final reason = msg.payload['reason'] as String? ?? '';
-          onAiStatusReceived?.call(qId, status, reason);
         }
-      } catch (_) {
+      } catch (e) {
+        AppLogger.warning('sync', 'Inbound frame error (${e.runtimeType})');
         // Discard errors on malformed messages and close
         try {
           await socket.close();
         } catch (_) {}
       }
-    }, onError: (_) {
+    }, onError: (Object e) {
+      AppLogger.warning('sync', 'Inbound socket error (${e.runtimeType})');
       try {
         socket.close();
       } catch (_) {}
@@ -515,26 +906,87 @@ class SyncEngine {
     });
   }
 
-  Future<void> _handlePairRequest(Socket socket, SyncMessage msg) async {
+  Future<void> _handlePairRequest(
+    Socket socket,
+    SyncMessage msg,
+  ) async {
+    final identity = await _ensureTlsIdentity();
     final localDeviceId = await _deviceRepo.getLocalDeviceId();
     final localDeviceName = await _deviceRepo.getLocalDeviceName();
 
-    final pin = msg.payload['pairing_code'] as String?;
+    final pin = msg.payload['pairing_code'] as String? ?? '';
     final peerName = msg.payload['name'] as String? ?? 'SyncTask Peer';
-    final peerFingerprint = msg.payload['fingerprint'] as String? ?? '';
+    final peerCertPem = msg.payload['cert_pem'] as String?;
+    final declaredFp = msg.payload['fingerprint'] as String? ?? '';
 
     final now = DateTime.now();
     final isPinValid = _activePairingPin != null &&
         _pairingPinExpiry != null &&
         now.isBefore(_pairingPinExpiry!) &&
-        pin == _activePairingPin;
+        pin.isNotEmpty &&
+        _constantTimeEquals(pin, _activePairingPin!);
 
     if (!isPinValid) {
-      AppLogger.warning('pairing', 'Inbound pair request rejected: Invalid or expired PIN $pin from ${socket.remoteAddress.address}');
+      _failedPairingAttempts++;
+      if (_failedPairingAttempts >= maxPairingAttempts) {
+        cancelPairingPin();
+        AppLogger.warning(
+          'security',
+          'Pairing PIN invalidated after $maxPairingAttempts failed attempts from ${socket.remoteAddress.address}',
+        );
+      } else {
+        AppLogger.warning(
+          'pairing',
+          'Inbound pair request rejected (invalid/expired PIN, attempt $_failedPairingAttempts/$maxPairingAttempts) from ${socket.remoteAddress.address}',
+        );
+      }
       _sendMsg(socket, SyncMessage.pairReject(
         senderId: localDeviceId,
         reason: 'Invalid or expired pairing code',
       ));
+      await socket.flush();
+      await socket.close();
+      return;
+    }
+
+    if (peerCertPem == null || peerCertPem.isEmpty || declaredFp.isEmpty) {
+      _sendMsg(socket, SyncMessage.pairReject(
+        senderId: localDeviceId,
+        reason: 'Client X.509 certificate required',
+      ));
+      await socket.flush();
+      await socket.close();
+      return;
+    }
+
+    String peerCertFingerprint;
+    try {
+      peerCertFingerprint = TlsIdentity.fingerprintOfDer(
+        TlsIdentity.pemToDer(peerCertPem),
+      );
+      TlsIdentity.rsaPublicKeyFromCertPem(peerCertPem);
+    } catch (_) {
+      _sendMsg(socket, SyncMessage.pairReject(
+        senderId: localDeviceId,
+        reason: 'Invalid client X.509 certificate or weak key',
+      ));
+      await socket.flush();
+      await socket.close();
+      return;
+    }
+
+    if (!_constantTimeEquals(peerCertFingerprint, declaredFp) ||
+        !_verifySignedMessage(
+          msg: msg,
+          peerCertPem: peerCertPem,
+          expectedPeerFingerprint: peerCertFingerprint,
+          serverIdentity: identity,
+        )) {
+      _sendMsg(socket, SyncMessage.pairReject(
+        senderId: localDeviceId,
+        reason: 'Invalid client proof-of-possession signature',
+      ));
+      await socket.flush();
       await socket.close();
       return;
     }
@@ -548,11 +1000,12 @@ class SyncEngine {
         (msg.payload['listen_port'] as int?) ??
         43884;
 
-    // Save as paired and trusted
+    // Persist peer certificate & save trusted device with pinned SHA-256 fingerprint
+    await identity.savePeerCert(msg.senderId, peerCertPem);
     final newDevice = Device(
       id: msg.senderId,
       name: peerName,
-      fingerprint: peerFingerprint,
+      fingerprint: peerCertFingerprint,
       ipAddress: peerIp,
       port: peerPort,
       pairedAt: now,
@@ -563,14 +1016,17 @@ class SyncEngine {
     await _deviceRepo.save(newDevice);
     cancelPairingPin(); // Invalidate PIN after successful pair
 
-    _sendMsg(socket, SyncMessage.pairAccept(
+    final acceptMsg = SyncMessage.pairAccept(
       senderId: localDeviceId,
       deviceName: localDeviceName,
-      fingerprint: sha256.convert(utf8.encode('$localDeviceId:$pin')).toString(),
+      fingerprint: identity.fingerprint,
       port: actualPort ?? 43884,
-    ));
+    );
+    acceptMsg.payload['cert_pem'] = identity.certPem;
+    _sendMsg(socket, acceptMsg);
+    await socket.flush();
 
-    AppLogger.info('pairing', 'Accepted inbound pairing from $peerName ($peerIp:$peerPort). Saved to devices.');
+    AppLogger.info('pairing', 'Accepted TLS pairing from $peerName ($peerIp:$peerPort).');
     onDevicePaired?.call(newDevice);
   }
 
@@ -662,11 +1118,34 @@ class SyncEngine {
 
   Future<void> _handleInboundFileMeta(Socket socket, SyncMessage msg, Device sender) async {
     final transferId = msg.payload['transfer_id'] as String? ?? '';
+    if (!_safeTransferId.hasMatch(transferId)) {
+      AppLogger.warning('security', 'Rejected invalid transfer_id from ${sender.name}');
+      _sendMsg(socket, SyncMessage.fileAck(
+        senderId: await _deviceRepo.getLocalDeviceId(),
+        transferId: 'invalid',
+        success: false,
+        error: 'Invalid transfer_id',
+      ));
+      return;
+    }
     try {
-      final fileName = msg.payload['file_name'] as String;
+      final fileName = sanitizeFileName(msg.payload['file_name'] as String);
       final fileSize = msg.payload['file_size'] as int;
       final checksum = msg.payload['checksum'] as String;
       final totalChunks = msg.payload['total_chunks'] as int;
+
+      if (fileSize < 0 ||
+          fileSize > maxTransferFileBytes ||
+          totalChunks < 1 ||
+          totalChunks > maxTransferChunks) {
+        _sendMsg(socket, SyncMessage.fileAck(
+          senderId: await _deviceRepo.getLocalDeviceId(),
+          transferId: transferId,
+          success: false,
+          error: 'File size or chunk count out of allowed bounds',
+        ));
+        return;
+      }
 
       AppLogger.info('media', 'Inbound file transfer started: $transferId ($fileSize bytes, $totalChunks chunks) from ${sender.name}');
 
@@ -710,6 +1189,10 @@ class SyncEngine {
     final state = _inboundTransfers[transferId];
     if (state == null) {
       AppLogger.warning('media', 'Received chunk for uninitialized transfer $transferId');
+      return;
+    }
+    if (state.senderId != msg.senderId) {
+      AppLogger.warning('security', 'Rejected chunk sender mismatch on transfer $transferId');
       return;
     }
 
@@ -807,13 +1290,17 @@ class SyncEngine {
 
     AppLogger.info('media', 'Connecting to ${device.name} ($host:${device.port}) to send file ($fileSize bytes, $totalChunks chunks)');
 
-    final socket = await Socket.connect(
-      host,
-      device.port,
-      timeout: const Duration(seconds: 8),
-    );
-
+    SecureSocket? socket;
     try {
+      final identity = await _ensureTlsIdentity();
+      final conn = await _connectSecure(
+        host: host,
+        port: device.port,
+        pinnedFingerprint: device.fingerprint,
+        timeout: const Duration(seconds: 8),
+      );
+      socket = conn.socket;
+
       final lines = utf8.decoder.bind(socket).transform(const LineSplitter());
       final completer = Completer<bool>();
 
@@ -848,20 +1335,34 @@ class SyncEngine {
         if (!completer.isCompleted) completer.complete(false);
       });
 
-      _sendMsg(socket, SyncMessage.hello(
-        senderId: localDeviceId,
-        deviceName: localDeviceName,
-      ));
+      _sendMsg(
+        socket,
+        _signMessage(
+          SyncMessage.hello(
+            senderId: localDeviceId,
+            deviceName: localDeviceName,
+          ),
+          serverFingerprint: device.fingerprint,
+          identity: identity,
+        ),
+      );
 
-      _sendMsg(socket, SyncMessage.fileMeta(
-        senderId: localDeviceId,
-        transferId: transferId,
-        fileName: fileName,
-        fileSize: fileSize,
-        fileType: path.extension(fileName),
-        checksum: checksum,
-        totalChunks: totalChunks,
-      ));
+      _sendMsg(
+        socket,
+        _signMessage(
+          SyncMessage.fileMeta(
+            senderId: localDeviceId,
+            transferId: transferId,
+            fileName: fileName,
+            fileSize: fileSize,
+            fileType: path.extension(fileName),
+            checksum: checksum,
+            totalChunks: totalChunks,
+          ),
+          serverFingerprint: device.fingerprint,
+          identity: identity,
+        ),
+      );
 
       await socket.flush();
 
@@ -877,13 +1378,20 @@ class SyncEngine {
         final chunk = fileBytes.sublist(start, end);
         final base64Chunk = base64Encode(chunk);
 
-        _sendMsg(socket, SyncMessage.fileChunk(
-          senderId: localDeviceId,
-          transferId: transferId,
-          chunkIndex: i,
-          totalChunks: totalChunks,
-          dataBase64: base64Chunk,
-        ));
+        _sendMsg(
+          socket,
+          _signMessage(
+            SyncMessage.fileChunk(
+              senderId: localDeviceId,
+              transferId: transferId,
+              chunkIndex: i,
+              totalChunks: totalChunks,
+              dataBase64: base64Chunk,
+            ),
+            serverFingerprint: device.fingerprint,
+            identity: identity,
+          ),
+        );
 
         bytesSent += chunk.length;
         onProgress?.call(bytesSent, fileSize);
@@ -906,9 +1414,12 @@ class SyncEngine {
 
       await sub.cancel();
       return success;
+    } catch (e) {
+      AppLogger.error('media', 'File transfer $transferId failed: $e');
+      return false;
     } finally {
       try {
-        await socket.close();
+        await socket?.close();
       } catch (_) {}
     }
   }
@@ -937,11 +1448,12 @@ class SyncEngine {
 
     Socket socket;
     try {
-      socket = await Socket.connect(
-        host,
-        port,
+      final conn = await _connectSecure(
+        host: host,
+        port: port,
         timeout: const Duration(seconds: 8),
       );
+      socket = conn.socket;
     } catch (e) {
       AppLogger.error('media', 'Failed to connect to Quick Share receiver $host:$port: $e');
       return false;
@@ -1034,90 +1546,12 @@ class SyncEngine {
 
       await sub.cancel();
       return success;
+    } catch (e) {
+      AppLogger.error('media', 'File transfer $transferId failed: $e');
+      return false;
     } finally {
       try {
         await socket.close();
-      } catch (_) {}
-    }
-  }
-
-  Future<void> _handleInboundAiQuery(Socket socket, SyncMessage msg) async {
-    final queryId = msg.payload['query_id'] as String? ?? '';
-    final prompt = msg.payload['prompt'] as String? ?? '';
-    final localDeviceId = await _deviceRepo.getLocalDeviceId();
-
-    if (ResourceManager.instance.isUnderMemoryPressure) {
-      _sendMsg(socket, SyncMessage.aiStatus(
-        senderId: localDeviceId,
-        queryId: queryId,
-        status: 'busy',
-        reason: 'Host is currently under memory pressure',
-      ));
-      return;
-    }
-
-    try {
-      final answer = await ManagedModelGateway.instance.generate(prompt);
-      _sendMsg(socket, SyncMessage.aiResponse(
-        senderId: localDeviceId,
-        queryId: queryId,
-        text: answer,
-        isComplete: true,
-      ));
-    } catch (e) {
-      _sendMsg(socket, SyncMessage.aiStatus(
-        senderId: localDeviceId,
-        queryId: queryId,
-        status: 'error',
-        reason: e.toString(),
-      ));
-    }
-  }
-
-  /// Sends an AI prompt to a paired remote peer (e.g. mobile offloading to PC).
-  Future<bool> sendAiQuery({
-    required Device peer,
-    required String queryId,
-    required String prompt,
-    String? model,
-    Duration timeout = const Duration(seconds: 12),
-  }) async {
-    Socket? socket;
-    try {
-      final localDeviceId = await _deviceRepo.getLocalDeviceId();
-      socket = await Socket.connect(peer.ipAddress, peer.port, timeout: timeout);
-
-      final msg = SyncMessage.aiQuery(
-        senderId: localDeviceId,
-        queryId: queryId,
-        prompt: prompt,
-        model: model,
-      );
-      _sendMsg(socket, msg);
-
-      final lineStream = utf8.decoder.bind(socket).transform(const LineSplitter());
-      await for (final line in lineStream.timeout(timeout)) {
-        if (line.trim().isEmpty) continue;
-        final response = SyncMessage.fromJson(line);
-        if (response.type == SyncMessageType.aiResponse) {
-          final text = response.payload['text'] as String? ?? '';
-          final complete = response.payload['is_complete'] as bool? ?? true;
-          onAiResponseReceived?.call(queryId, text, complete);
-          return true;
-        } else if (response.type == SyncMessageType.aiStatus) {
-          final status = response.payload['status'] as String? ?? 'busy';
-          final reason = response.payload['reason'] as String? ?? '';
-          onAiStatusReceived?.call(queryId, status, reason);
-          return false;
-        }
-      }
-      return false;
-    } catch (e) {
-      AppLogger.warning('sync', 'Failed to offload AI query to peer ${peer.name}: $e');
-      return false;
-    } finally {
-      try {
-        await socket?.close();
       } catch (_) {}
     }
   }

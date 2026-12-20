@@ -5,11 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../platform/window_service.dart';
+import '../clipboard/clipboard_controller.dart';
 import '../media_transfer/media_transfer_controller.dart';
 import '../media_transfer/models/media_transfer.dart';
+import '../sync/sync_controller.dart';
 import '../tasks/task_controller.dart';
-import '../sky/sky_controller.dart';
-import '../sky/widgets/sky_mascot_widget.dart';
 
 class DesktopFloatingBubble extends StatefulWidget {
   const DesktopFloatingBubble({super.key});
@@ -24,6 +24,7 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
   late final Animation<double> _scaleAnimation;
   bool _isHovered = false;
   Offset _pointerDownPos = Offset.zero;
+  int _pointerDownButtons = 0;
   bool _didDrag = false;
   StreamSubscription? _mediaSub;
   MediaTransferItem? _recentMedia;
@@ -37,11 +38,12 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
       duration: const Duration(milliseconds: 2400),
     )..repeat(reverse: true);
 
-    _scaleAnimation = Tween<double>(begin: 0.96, end: 1.04).animate(
+    _scaleAnimation = Tween<double>(begin: 0.98, end: 1.03).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOutSine),
     );
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final mediaCtrl = context.read<MediaTransferController?>();
       if (mediaCtrl != null) {
         _mediaSub = mediaCtrl.onMediaReceived.listen((item) {
@@ -72,15 +74,23 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
   }
 
   bool _isImageFile(String path) {
-    final ext = path.split('.').last.toLowerCase();
+    final parts = path.split('.');
+    if (parts.length < 2) return false;
+    final ext = parts.last.toLowerCase();
     return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'].contains(ext);
   }
 
   @override
   Widget build(BuildContext context) {
     final taskController = context.watch<TaskController>();
-    final sky = context.watch<SkyController?>();
+    SyncController? syncController;
+    try {
+      syncController = context.watch<SyncController?>();
+    } catch (_) {
+      syncController = null;
+    }
     final pendingCount = taskController.tasks.where((t) => !t.completed).length;
+    final isConnected = syncController?.hasConnectedDevice ?? false;
 
     return Directionality(
       textDirection: TextDirection.ltr,
@@ -93,6 +103,7 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
           child: Listener(
             onPointerDown: (event) {
               _pointerDownPos = event.position;
+              _pointerDownButtons = event.buttons;
               _didDrag = false;
             },
             onPointerMove: (event) {
@@ -102,22 +113,19 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
               }
             },
             onPointerUp: (event) {
-              // Single click without drag: immediately open the floating panel!
-              if (!_didDrag) {
+              // Single primary click without drag opens panel (avoid right-click).
+              if (!_didDrag && (_pointerDownButtons & 1) != 0) {
                 PlatformWindowService.setWindowMode(AppWindowMode.panel);
               }
             },
             child: GestureDetector(
-              onTap: () {
-                if (!_didDrag) {
-                  PlatformWindowService.setWindowMode(AppWindowMode.panel);
-                }
-              },
               onSecondaryTapUp: (details) {
                 _showContextMenu(context, details.globalPosition);
               },
               child: Tooltip(
-                message: 'SyncTask • $pendingCount pending\nClick: open panel • Right-click: options / exit • Drag to move',
+                message: 'SyncTask • $pendingCount pending'
+                    '${isConnected ? " • Connected" : ""}\n'
+                    'Click: open • Right-click: options • Drag: move',
                 waitDuration: const Duration(milliseconds: 350),
                 child: AnimatedBuilder(
                   animation: _scaleAnimation,
@@ -142,47 +150,52 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
                           offset: const Offset(0, 3),
                         ),
                         BoxShadow(
-                          color: const Color(0xFF185ABD).withValues(alpha: _isHovered ? 0.25 : 0.15),
+                          color: const Color(0xFF185ABD).withValues(alpha: _isHovered ? 0.26 : 0.16),
                           blurRadius: 16,
                           spreadRadius: 1,
                         ),
                       ],
                       border: Border.all(
-                        color: const Color(0xFFE2E8F0),
+                        color: const Color(0xFF185ABD).withValues(alpha: _isHovered ? 0.45 : 0.22),
                         width: 1.5,
                       ),
                     ),
                     child: Stack(
                       alignment: Alignment.center,
                       children: [
-                        // Center Content: Either Recent Image Thumbnail, Sky Mascot, or Default Logo
                         if (_recentMedia != null &&
                             File(_recentMedia!.filePath).existsSync() &&
                             _isImageFile(_recentMedia!.filePath))
                           ClipOval(
                             child: Image.file(
                               File(_recentMedia!.filePath),
-                              width: 66,
-                              height: 66,
+                              width: 64,
+                              height: 64,
                               fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => _buildLogo(),
                             ),
-                          )
-                        else if (const String.fromEnvironment('APP_EDITION') == 'ai')
-                          SkyMascotWidget(
-                            size: 64,
-                            mood: sky?.mood ?? SkyMascotMood.idle,
                           )
                         else
-                          ClipOval(
-                            child: Image.asset(
-                              'assets/logo.png',
-                              width: 58,
-                              height: 58,
-                              fit: BoxFit.cover,
+                          _buildLogo(),
+
+                        // Online peer status dot (bottom-right)
+                        Positioned(
+                          bottom: 6,
+                          right: 6,
+                          child: Container(
+                            width: 12,
+                            height: 12,
+                            decoration: BoxDecoration(
+                              color: isConnected
+                                  ? const Color(0xFF22C55E)
+                                  : const Color(0xFF94A3B8),
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Colors.white, width: 2),
                             ),
                           ),
+                        ),
 
-                        // Pending tasks badge
+                        // Pending tasks badge (top-right)
                         if (pendingCount > 0)
                           Positioned(
                             top: 4,
@@ -193,8 +206,8 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.redAccent,
-                                shape: BoxShape.circle,
+                                color: const Color(0xFFEF4444),
+                                borderRadius: BorderRadius.circular(10),
                                 border: Border.all(color: Colors.white, width: 1.5),
                                 boxShadow: const [
                                   BoxShadow(
@@ -232,7 +245,22 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
     );
   }
 
+  Widget _buildLogo() {
+    return ClipOval(
+      child: Image.asset(
+        'assets/logo_ai.png',
+        width: 62,
+        height: 62,
+        fit: BoxFit.cover,
+      ),
+    );
+  }
+
   void _showContextMenu(BuildContext context, Offset position) {
+    final syncCtrl = context.read<SyncController?>();
+    final clipCtrl = context.read<ClipboardController?>();
+    final taskCtrl = context.read<TaskController>();
+
     showMenu<void>(
       context: context,
       position: RelativeRect.fromLTRB(position.dx, position.dy, 0, 0),
@@ -243,17 +271,42 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
             children: [
               Icon(Icons.dashboard_customize_outlined, size: 18),
               SizedBox(width: 8),
-              Text('Open Floating Panel'),
+              Text('Open Quick Panel'),
             ],
           ),
         ),
-        PopupMenuItem(
+        if (syncCtrl != null)
+          PopupMenuItem<void>(
+            onTap: () async {
+              await syncCtrl.syncAll();
+              taskCtrl.refresh();
+            },
+            child: const Row(
+              children: [
+                Icon(Icons.sync_rounded, size: 18, color: Color(0xFF185ABD)),
+                SizedBox(width: 8),
+                Text('Sync Devices Now'),
+              ],
+            ),
+          ),
+        if (clipCtrl != null && clipCtrl.isEnabled && !clipCtrl.isPaused)
+          PopupMenuItem<void>(
+            onTap: () => clipCtrl.sendCurrentClipboardNow(),
+            child: const Row(
+              children: [
+                Icon(Icons.content_paste_go_outlined, size: 18, color: Colors.purple),
+                SizedBox(width: 8),
+                Text('Send Clipboard Now'),
+              ],
+            ),
+          ),
+        PopupMenuItem<void>(
           onTap: () => PlatformWindowService.setWindowMode(AppWindowMode.normal),
           child: const Row(
             children: [
               Icon(Icons.open_in_full_rounded, size: 18),
               SizedBox(width: 8),
-              Text('Close Bubble (Open Full App)'),
+              Text('Open Full App'),
             ],
           ),
         ),
@@ -264,7 +317,7 @@ class _DesktopFloatingBubbleState extends State<DesktopFloatingBubble>
             children: [
               Icon(Icons.power_settings_new_rounded, size: 18, color: Colors.redAccent),
               SizedBox(width: 8),
-              Text('Exit SyncTask Completely', style: TextStyle(color: Colors.redAccent)),
+              Text('Exit SyncTask', style: TextStyle(color: Colors.redAccent)),
             ],
           ),
         ),

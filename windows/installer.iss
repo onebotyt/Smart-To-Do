@@ -1,17 +1,17 @@
 #ifndef MyAppName
-#define MyAppName "SyncTask"
+#define MyAppName "SyncTask AI Studio"
 #endif
 #ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
 #endif
 #ifndef MyAppId
-#define MyAppId "{{D37F27B4-6E11-4775-926B-3C4254DF5742}"
+#define MyAppId "{{E48A38C5-7F22-4886-A37C-4D5365EA6853}"
 #endif
 #ifndef OutputBaseFilename
-#define OutputBaseFilename "SyncTask-Setup"
+#define OutputBaseFilename "SyncTask-AI-Studio-Setup"
 #endif
 #ifndef SetupIcon
-#define SetupIcon "runner\resources\app_icon.ico"
+#define SetupIcon "runner\resources\app_icon_ai.ico"
 #endif
 #define MyAppPublisher "Girdhar Dhami (OneBotYT)"
 #define MyAppURL "https://github.com/onebotyt/Smart-To-Do"

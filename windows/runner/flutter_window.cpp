@@ -1,12 +1,76 @@
 #include "flutter_window.h"
 
+#include <algorithm>
+#include <cstring>
+#include <cwctype>
 #include <optional>
 #include <windows.h>
 #include <dwmapi.h>
+#include <objidl.h>
 #include <shellapi.h>
 #include <vector>
 
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+#include <gdiplus.h>
+
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+bool IsSupportedImageExt(const std::wstring& path) {
+  auto dot = path.find_last_of(L'.');
+  if (dot == std::wstring::npos) return false;
+  std::wstring ext = path.substr(dot);
+  std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+  return ext == L".png" || ext == L".jpg" || ext == L".jpeg" ||
+         ext == L".webp" || ext == L".gif" || ext == L".bmp";
+}
+
+std::wstring Utf8ToWide(const std::string& str) {
+  if (str.empty()) return {};
+  int len = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, nullptr, 0);
+  if (len <= 0) return {};
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, out.data(), len);
+  if (!out.empty() && out.back() == L'\0') out.pop_back();
+  return out;
+}
+
+std::string WideToUtf8(const std::wstring& wstr) {
+  if (wstr.empty()) return {};
+  int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, nullptr, 0,
+                                nullptr, nullptr);
+  if (len <= 0) return {};
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, out.data(), len, nullptr,
+                      nullptr);
+  if (!out.empty() && out.back() == '\0') out.pop_back();
+  return out;
+}
+
+bool GetPngEncoderClsid(CLSID* out_clsid) {
+  UINT num = 0;
+  UINT size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  if (size == 0) return false;
+  std::vector<BYTE> buffer(size);
+  auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buffer.data());
+  if (Gdiplus::GetImageEncoders(num, size, encoders) != Gdiplus::Ok) {
+    return false;
+  }
+  for (UINT i = 0; i < num; ++i) {
+    if (wcscmp(encoders[i].MimeType, L"image/png") == 0) {
+      *out_clsid = encoders[i].Clsid;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -480,6 +544,147 @@ bool FlutterWindow::OnCreate() {
     }
   });
 
+  // Initialize GDI+ for native clipboard image read/write (PNG <-> CF_DIB)
+  Gdiplus::GdiplusStartupInput gdiplus_input;
+  Gdiplus::GdiplusStartup(&gdiplus_token_, &gdiplus_input, nullptr);
+
+  media_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "com.synctask/media_share",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  media_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    if (call.method_name() == "getClipboardImage") {
+      DWORD seq = GetClipboardSequenceNumber();
+      if (seq != 0 && seq == last_clip_image_seq_) {
+        if (last_clip_image_path_.empty()) {
+          result->Success();
+        } else {
+          result->Success(flutter::EncodableValue(last_clip_image_path_));
+        }
+        return;
+      }
+
+      std::string out_path;
+      if (OpenClipboard(this->GetHandle())) {
+        if (IsClipboardFormatAvailable(CF_BITMAP)) {
+          HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+          if (hbmp && gdiplus_token_ != 0) {
+            Gdiplus::Bitmap bmp(hbmp, nullptr);
+            CLSID png_clsid;
+            if (bmp.GetLastStatus() == Gdiplus::Ok &&
+                GetPngEncoderClsid(&png_clsid)) {
+              wchar_t temp_dir[MAX_PATH];
+              DWORD dir_len = GetTempPathW(MAX_PATH, temp_dir);
+              if (dir_len > 0 && dir_len < MAX_PATH) {
+                std::wstring target =
+                    std::wstring(temp_dir) + L"synctask_clip_in.png";
+                if (bmp.Save(target.c_str(), &png_clsid, nullptr) ==
+                    Gdiplus::Ok) {
+                  out_path = WideToUtf8(target);
+                }
+              }
+            }
+          }
+        } else if (IsClipboardFormatAvailable(CF_HDROP)) {
+          HDROP hdrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+          if (hdrop && DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0) == 1) {
+            wchar_t file_buf[MAX_PATH];
+            if (DragQueryFileW(hdrop, 0, file_buf, MAX_PATH) > 0) {
+              std::wstring dropped(file_buf);
+              if (IsSupportedImageExt(dropped)) {
+                out_path = WideToUtf8(dropped);
+              }
+            }
+          }
+        }
+        CloseClipboard();
+      }
+
+      last_clip_image_seq_ = seq;
+      last_clip_image_path_ = out_path;
+      if (out_path.empty()) {
+        result->Success();
+      } else {
+        result->Success(flutter::EncodableValue(out_path));
+      }
+    } else if (call.method_name() == "setClipboardImage") {
+      bool ok = false;
+      const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+      if (args && gdiplus_token_ != 0) {
+        auto it = args->find(flutter::EncodableValue("filePath"));
+        if (it != args->end()) {
+          if (const auto* path_str = std::get_if<std::string>(&it->second)) {
+            std::wstring wpath = Utf8ToWide(*path_str);
+            std::unique_ptr<Gdiplus::Bitmap> bmp(
+                Gdiplus::Bitmap::FromFile(wpath.c_str()));
+            if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+              UINT width = bmp->GetWidth();
+              UINT height = bmp->GetHeight();
+              if (width > 0 && height > 0 && width <= 16384 && height <= 16384) {
+                Gdiplus::Rect rect(0, 0, static_cast<INT>(width),
+                                   static_cast<INT>(height));
+                Gdiplus::BitmapData data;
+                if (bmp->LockBits(&rect, Gdiplus::ImageLockModeRead,
+                                  PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                  SIZE_T row_bytes = static_cast<SIZE_T>(width) * 4;
+                  SIZE_T pixel_bytes = row_bytes * static_cast<SIZE_T>(height);
+                  SIZE_T total_bytes = sizeof(BITMAPINFOHEADER) + pixel_bytes;
+                  HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+                  if (hmem) {
+                    BYTE* dst = static_cast<BYTE*>(GlobalLock(hmem));
+                    if (dst) {
+                      auto* bmi = reinterpret_cast<BITMAPINFOHEADER*>(dst);
+                      ZeroMemory(bmi, sizeof(BITMAPINFOHEADER));
+                      bmi->biSize = sizeof(BITMAPINFOHEADER);
+                      bmi->biWidth = static_cast<LONG>(width);
+                      bmi->biHeight = static_cast<LONG>(height);  // bottom-up
+                      bmi->biPlanes = 1;
+                      bmi->biBitCount = 32;
+                      bmi->biCompression = BI_RGB;
+                      bmi->biSizeImage = static_cast<DWORD>(pixel_bytes);
+
+                      BYTE* pixels = dst + sizeof(BITMAPINFOHEADER);
+                      const BYTE* src_base = static_cast<const BYTE*>(data.Scan0);
+                      for (UINT y = 0; y < height; ++y) {
+                        const BYTE* src_row =
+                            src_base +
+                            static_cast<ptrdiff_t>(y) * data.Stride;
+                        BYTE* dst_row =
+                            pixels +
+                            static_cast<SIZE_T>(height - 1 - y) * row_bytes;
+                        memcpy(dst_row, src_row, row_bytes);
+                      }
+                      GlobalUnlock(hmem);
+
+                      if (OpenClipboard(this->GetHandle())) {
+                        EmptyClipboard();
+                        if (SetClipboardData(CF_DIB, hmem) != nullptr) {
+                          ok = true;
+                          hmem = nullptr;  // clipboard now owns memory
+                          last_clip_image_seq_ = GetClipboardSequenceNumber();
+                          last_clip_image_path_.clear();
+                        }
+                        CloseClipboard();
+                      }
+                    }
+                    if (hmem) GlobalFree(hmem);
+                  }
+                  bmp->UnlockBits(&data);
+                }
+              }
+            }
+          }
+        }
+      }
+      result->Success(flutter::EncodableValue(ok));
+    } else {
+      result->NotImplemented();
+    }
+  });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -495,7 +700,12 @@ void FlutterWindow::OnDestroy() {
     startup_channel_ = nullptr;
     update_channel_ = nullptr;
     settings_channel_ = nullptr;
+    media_channel_ = nullptr;
     flutter_controller_ = nullptr;
+  }
+  if (gdiplus_token_ != 0) {
+    Gdiplus::GdiplusShutdown(gdiplus_token_);
+    gdiplus_token_ = 0;
   }
 
   Win32Window::OnDestroy();

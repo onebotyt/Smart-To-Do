@@ -23,6 +23,7 @@ class SyncController extends ChangeNotifier {
   StreamSubscription? _discoverySub;
   Timer? _debounceTimer;
   Timer? _periodicSyncTimer;
+  bool _disposed = false;
 
   SyncController({
     required TaskRepository taskRepo,
@@ -83,12 +84,11 @@ class SyncController extends ChangeNotifier {
 
     _discoverySub = _discovery.peersStream.listen((peers) {
       _discoveredPeers = peers;
-      for (final p in peers) {
-        final existing = _devices.where((d) => d.id == p.id).firstOrNull;
-        if (existing != null && (existing.ipAddress != p.ipAddress || existing.port != p.port)) {
-          _deviceRepo.updateLastSeen(p.id, ipAddress: p.ipAddress, port: p.port);
-          triggerAutoSync();
-        }
+      // Do NOT overwrite trusted device IP/port in SQLite from unauthenticated UDP beacons.
+      // Only trigger auto-sync when a known peer appears so mTLS verifies identity first.
+      final hasKnownOnline = peers.any((p) => _devices.any((d) => d.id == p.id && d.trusted));
+      if (hasKnownOnline && !_isSyncing) {
+        triggerAutoSync();
       }
       notifyListeners();
     });
@@ -113,7 +113,9 @@ class SyncController extends ChangeNotifier {
   }
 
   Future<void> refreshDevices() async {
+    if (_disposed) return;
     _devices = await _deviceRepo.getAll();
+    if (_disposed) return;
     notifyListeners();
   }
 
@@ -252,6 +254,7 @@ class SyncController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _debounceTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _discoverySub?.cancel();

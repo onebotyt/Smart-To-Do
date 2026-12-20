@@ -120,8 +120,8 @@ class FloatingBubbleService : Service() {
         bubbleContainer = FrameLayout(this).apply {
             val bgDrawable = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#0B132B"))
-                setStroke((1.5 * density).toInt(), Color.parseColor("#38BDF8"))
+                setColor(Color.WHITE)
+                setStroke((1.5 * density).toInt(), Color.parseColor("#CBD5E1"))
             }
             background = bgDrawable
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -129,9 +129,9 @@ class FloatingBubbleService : Service() {
             }
 
             val iconView = ImageView(context).apply {
-                setImageResource(R.drawable.ic_sky_mascot)
+                setImageResource(R.mipmap.ic_launcher_ai_round)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                val pad = (4 * density).toInt()
+                val pad = (2 * density).toInt()
                 setPadding(pad, pad, pad, pad)
             }
             addView(
@@ -368,7 +368,7 @@ class FloatingBubbleService : Service() {
         handleBarContainer.setOnTouchListener(dragTouchListener)
 
         val iconView = ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
+            setImageResource(R.mipmap.ic_launcher_ai)
             val iconSize = (22 * density).toInt()
             layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
                 marginEnd = (8 * density).toInt()
